@@ -15,6 +15,30 @@ struct AppSettings {
     std::string api_key;
 };
 
+// IPv4 peer-address classification helpers (host byte order) for Management UI access control.
+inline bool is_loopback_ipv4(uint32_t ip_host_order) noexcept {
+    return ((ip_host_order >> 24) == 127u);
+}
+
+// Loopback (127.0.0.0/8), RFC1918 LAN (10/8, 172.16/12, 192.168/16),
+// Tailscale / CGNAT (100.64.0.0/10), and link-local (169.254.0.0/16).
+inline bool is_private_or_tailscale_ipv4(uint32_t ip_host_order) noexcept {
+    const uint32_t o1 = (ip_host_order >> 24) & 0xFFu;
+    const uint32_t o2 = (ip_host_order >> 16) & 0xFFu;
+    if (o1 == 127u) return true;
+    if (o1 == 10u) return true;
+    if (o1 == 172u && (o2 >= 16u && o2 <= 31u)) return true;
+    if (o1 == 192u && o2 == 168u) return true;
+    if (o1 == 100u && (o2 >= 64u && o2 <= 127u)) return true;
+    if (o1 == 169u && o2 == 254u) return true;
+    return false;
+}
+
+inline bool is_mgmt_peer_allowed(uint32_t ip_host_order, bool allow_lan) noexcept {
+    if (is_loopback_ipv4(ip_host_order)) return true;
+    return allow_lan && is_private_or_tailscale_ipv4(ip_host_order);
+}
+
 bool load_app_settings_file(const std::string& path, AppSettings& out, std::string* err = nullptr);
 bool save_app_settings_file(const std::string& path, const AppSettings& cfg, std::string* err = nullptr);
 

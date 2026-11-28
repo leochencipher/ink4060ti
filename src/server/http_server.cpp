@@ -1522,8 +1522,7 @@ void HttpServer::accept_loop() {
             if (!running_.load()) break;
             continue;
         }
-        const uint32_t ip_h = ntohl(cli.sin_addr.s_addr);
-        const bool is_loopback = ((ip_h >> 24) == 127);
+        const uint32_t peer_ipv4 = ntohl(cli.sin_addr.s_addr);
 
         int nodelay = 1;
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
@@ -1533,8 +1532,8 @@ void HttpServer::accept_loop() {
             std::lock_guard<std::mutex> lk(clients_mu_);
             ++active_clients_;
         }
-        std::thread([this, cs, is_loopback]() {
-            handle_client(static_cast<intptr_t>(cs), is_loopback);
+        std::thread([this, cs, peer_ipv4]() {
+            handle_client(static_cast<intptr_t>(cs), peer_ipv4);
             std::lock_guard<std::mutex> lk(clients_mu_);
             if (--active_clients_ == 0) clients_cv_.notify_all();
         }).detach();
@@ -1562,7 +1561,7 @@ bool HttpServer::check_api_auth(const HttpRequest& req) const {
     return false;
 }
 
-void HttpServer::handle_client(intptr_t client_sock, bool is_loopback) {
+void HttpServer::handle_client(intptr_t client_sock, uint32_t peer_ipv4) {
     SockType s = static_cast<SockType>(client_sock);
     std::string rx_buf;
     rx_buf.reserve(4096);
@@ -1588,12 +1587,18 @@ void HttpServer::handle_client(intptr_t client_sock, bool is_loopback) {
             continue;
         }
 
-        // Loopback-only guard for Management Web UI and local config/log APIs
+        // Management Web UI and config/log APIs: always allow 127.0.0.1 loopback;
+        // when Allow LAN is enabled, also allow private LAN and Tailscale (100.64.0.0/10) peers.
         const bool is_mgmt = (req.path == "/" || req.path == "/index.html" || req.path.rfind("/api/", 0) == 0);
         if (is_mgmt) {
-            if (!is_loopback) {
+            bool allow_lan_now = false;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                allow_lan_now = scfg_.allow_lan;
+            }
+            if (!is_mgmt_peer_allowed(peer_ipv4, allow_lan_now)) {
                 send_http_json(s, 403, "Forbidden",
-                               "{\"error\":{\"message\":\"Management UI and config/log APIs are restricted to 127.0.0.1 loopback\",\"type\":\"forbidden\"}}",
+                               "{\"error\":{\"message\":\"Management UI and config/log APIs are restricted to loopback (or LAN/Tailscale when Allow LAN is enabled)\",\"type\":\"forbidden\"}}",
                                false);
                 break;
             }

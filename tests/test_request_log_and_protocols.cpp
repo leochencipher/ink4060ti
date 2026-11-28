@@ -699,6 +699,52 @@ static int test_request_log_store_comprehensive() {
     return 0;
 }
 
+static uint32_t ipv4(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+    return (static_cast<uint32_t>(a) << 24) |
+           (static_cast<uint32_t>(b) << 16) |
+           (static_cast<uint32_t>(c) << 8) |
+           static_cast<uint32_t>(d);
+}
+
+static int test_mgmt_peer_access_control() {
+    // Loopback is always allowed regardless of allow_lan.
+    CHECK(is_mgmt_peer_allowed(ipv4(127, 0, 0, 1), false));
+    CHECK(is_mgmt_peer_allowed(ipv4(127, 0, 0, 1), true));
+
+    // Tailscale CGNAT range 100.64.0.0/10: allowed ONLY when allow_lan == true.
+    CHECK(!is_mgmt_peer_allowed(ipv4(100, 64, 0, 1), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(100, 100, 100, 100), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(100, 127, 255, 254), false));
+    CHECK(is_mgmt_peer_allowed(ipv4(100, 64, 0, 1), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(100, 100, 100, 100), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(100, 127, 255, 254), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(100, 63, 255, 255), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(100, 128, 0, 1), true));
+
+    // RFC1918 LAN and link-local: allowed ONLY when allow_lan == true.
+    CHECK(!is_mgmt_peer_allowed(ipv4(10, 0, 0, 1), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(172, 16, 0, 1), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(172, 31, 255, 254), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(192, 168, 1, 5), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(169, 254, 1, 1), false));
+    CHECK(is_mgmt_peer_allowed(ipv4(10, 0, 0, 1), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(172, 16, 0, 1), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(172, 31, 255, 254), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(192, 168, 1, 5), true));
+    CHECK(is_mgmt_peer_allowed(ipv4(169, 254, 1, 1), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(172, 15, 0, 1), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(172, 32, 0, 1), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(192, 169, 0, 1), true));
+
+    // Public internet IPs must never be allowed on Management UI.
+    CHECK(!is_mgmt_peer_allowed(ipv4(8, 8, 8, 8), false));
+    CHECK(!is_mgmt_peer_allowed(ipv4(8, 8, 8, 8), true));
+    CHECK(!is_mgmt_peer_allowed(ipv4(1, 1, 1, 1), true));
+
+    std::printf("[PASS] test_mgmt_peer_access_control (loopback, RFC1918 LAN, Tailscale 100.64/10, public deny)\n");
+    return 0;
+}
+
 int main() {
     if (test_vision_cpu_helpers() != 0) return 1;
     if (test_model_output_parser() != 0) return 1;
@@ -706,6 +752,7 @@ int main() {
     if (test_sampling_top_k_min_p_and_penalties() != 0) return 1;
     if (test_app_settings_roundtrip() != 0) return 1;
     if (test_request_log_store_comprehensive() != 0) return 1;
+    if (test_mgmt_peer_access_control() != 0) return 1;
     std::printf("\nALL VISION-CPU / PROTOCOLS / PARSER / SAMPLING / REQUEST-LOG / CONFIG TESTS PASSED!\n");
     return 0;
 }

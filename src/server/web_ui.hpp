@@ -233,7 +233,7 @@ async function saveConfig(){
     updateUrls(d.port, d.allow_lan, d.lan_ips);
     if(d.port !== oldPort){
       msg.textContent='Port changed to '+d.port+' — redirecting...';
-      setTimeout(()=>{ location.href = 'http://127.0.0.1:'+d.port+'/'; }, 600);
+      setTimeout(()=>{ location.href = location.protocol+'//'+location.hostname+':'+d.port+'/'; }, 600);
     } else {
       msg.textContent='Saved & hot-applied!';
       setTimeout(()=>{ msg.textContent=''; }, 3000);

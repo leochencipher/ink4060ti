@@ -246,7 +246,7 @@ private:
     };
 
     void accept_loop();
-    void handle_client(intptr_t client_sock, bool is_loopback);
+    void handle_client(intptr_t client_sock, uint32_t peer_ipv4);
     bool check_api_auth(const HttpRequest& req) const;
     bool rebind_listener(const std::string& new_host, int new_port, intptr_t prebound_sock, std::string* err);
 
