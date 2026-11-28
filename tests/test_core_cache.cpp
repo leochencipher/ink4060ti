@@ -1454,6 +1454,111 @@ static int test_compute_auto_ram_cache_budget() {
     return 0;
 }
 
+static int test_ik4060_loader_security_hardening() {
+    const std::string cfg_str = test_fixture::minimal_inkling2_config_json();
+    auto align_up = [](uint64_t v) { return (v + kIk4060Align - 1) & ~(kIk4060Align - 1); };
+    auto write_clean_file = [&](const std::string& p, size_t extra_gap_bytes, size_t append_bytes, uint8_t append_val,
+                                uint64_t override_data_bytes, uint64_t override_sub1, bool break_nul, uint32_t bad_qtype) {
+        std::vector<uint8_t> pay(128, 0x3A);
+        FILE* fp = std::fopen(p.c_str(), "wb");
+        CHECK(fp != nullptr);
+        auto pad64 = [&]() {
+            uint64_t cur = static_cast<uint64_t>(std::ftell(fp));
+            uint64_t nxt = align_up(cur);
+            if (nxt > cur) {
+                std::vector<uint8_t> z(static_cast<size_t>(nxt - cur), 0);
+                std::fwrite(z.data(), 1, z.size(), fp);
+            }
+        };
+        Ik4060Header hdr{};
+        std::fwrite(&hdr, sizeof(hdr), 1, fp);
+        pad64();
+        hdr.config_json_offset = static_cast<uint64_t>(std::ftell(fp));
+        hdr.config_json_bytes = cfg_str.size();
+        std::fwrite(cfg_str.data(), 1, cfg_str.size(), fp);
+        pad64();
+        if (extra_gap_bytes > 0) {
+            std::vector<uint8_t> gap(extra_gap_bytes, 0x5A);
+            std::fwrite(gap.data(), 1, gap.size(), fp);
+            pad64();
+        }
+        hdr.data_offset = static_cast<uint64_t>(std::ftell(fp));
+
+        Ik4060TensorEntry e{};
+        if (break_nul) {
+            std::memset(e.name, 'A', sizeof(e.name));
+        } else {
+            std::strncpy(e.name, "test.security.tensor", sizeof(e.name) - 1);
+        }
+        e.qtype = static_cast<QuantType>(bad_qtype);
+        e.flags = TENSOR_FLAG_GPU_RESIDENT;
+        e.ndim = 1;
+        e.shape[0] = pay.size();
+        e.data_offset = static_cast<uint64_t>(std::ftell(fp));
+        e.data_bytes = (override_data_bytes > 0) ? override_data_bytes : pay.size();
+        e.sub_offset[1] = override_sub1;
+        std::fwrite(pay.data(), 1, pay.size(), fp);
+
+        pad64();
+        hdr.num_tensors = 1;
+        hdr.tensor_table_offset = static_cast<uint64_t>(std::ftell(fp));
+        std::fwrite(&e, sizeof(e), 1, fp);
+        if (append_bytes > 0) {
+            std::vector<uint8_t> tail(append_bytes, append_val);
+            std::fwrite(tail.data(), 1, tail.size(), fp);
+        }
+        std::fseek(fp, 0, SEEK_SET);
+        std::fwrite(&hdr, sizeof(hdr), 1, fp);
+        std::fclose(fp);
+        return 0;
+    };
+
+    const std::string p = "test_security_audit.ik4060";
+    Ik4060Header hdr{};
+    InklingConfig cfg{};
+    std::vector<Ik4060TensorEntry> entries;
+    std::string err;
+
+    // 1. Clean file passes inspect()
+    CHECK(write_clean_file(p, 0, 0, 0, 0, 0, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+
+    // 2. Trailing 1 non-zero byte at EOF (smuggled payload byte) must be rejected
+    CHECK(write_clean_file(p, 0, 1, 0x4D, 0, 0, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+    CHECK(err.find("trailing") != std::string::npos || err.find("Trailing") != std::string::npos);
+
+    // 3. Trailing >= 64 bytes (even zeros, e.g. padded appended Trojan/archive) must be rejected
+    CHECK(write_clean_file(p, 0, 128, 0x00, 0, 0, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+    CHECK(err.find("Trailing") != std::string::npos);
+
+    // 4. Hidden unmapped >= 64B gap between config.json and data_offset must be rejected
+    CHECK(write_clean_file(p, 128, 0, 0, 0, 0, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+    CHECK(err.find("gap") != std::string::npos);
+
+    // 5. Out-of-bounds tensor data_bytes past EOF must be rejected
+    CHECK(write_clean_file(p, 0, 0, 0, 999999ULL, 0, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+
+    // 6. Out-of-bounds sub_offset must be rejected
+    CHECK(write_clean_file(p, 0, 0, 0, 0, 256, false, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+
+    // 7. Non-NUL-terminated tensor name must be rejected
+    CHECK(write_clean_file(p, 0, 0, 0, 0, 0, true, static_cast<uint32_t>(QuantType::BF16)) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+
+    // 8. Unknown QuantType must be rejected
+    CHECK(write_clean_file(p, 0, 0, 0, 0, 0, false, 99u) == 0);
+    CHECK(!Ik4060ModelWeights::inspect(p, hdr, cfg, entries, &err));
+
+    std::filesystem::remove(p);
+    std::printf("[PASS] test_ik4060_loader_security_hardening (EOF trailing bytes, gaps, bounds, NUL, qtype OK)\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cfg_path = (argc > 1) ? argv[1] : "";
     if (test_config_and_visit_plan(cfg_path) != 0) return 1;
@@ -1473,6 +1578,7 @@ int main(int argc, char** argv) {
     if (test_cache_edge_cases_and_oom_safety(cfg) != 0) return 1;
     if (test_prefix_cache_multithreaded_stress(cfg) != 0) return 1;
     if (test_ik4060_loader_roundtrip(cfg_path) != 0) return 1;
+    if (test_ik4060_loader_security_hardening() != 0) return 1;
     if (test_ssd_pack_read_write_and_bitflip_detection(cfg) != 0) return 1;
     if (test_ssd_startup_budget_reduction(cfg) != 0) return 1;
     if (test_ssd_target_kv_protection_from_own_dspark(cfg) != 0) return 1;

@@ -8,10 +8,10 @@
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-已实测通过-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-仅理论支持%20未实测-d97706?style=flat-square&logo=nvidia)](#1-支持设备)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#4-快速上手)
+[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-快速上手)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[English](README.md) · [简体中文](README_ZH.md) | [快速上手](#4-快速上手) · [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [量化损失](#3-量化精度与原版损失对比)
+[English](README.md) · [简体中文](README_ZH.md) | [快速上手](#5-快速上手) · [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [量化损失](#3-量化精度与原版损失对比) · [安全防投毒](#4-安全与供应链防投毒)
 
 </div>
 
@@ -75,7 +75,18 @@
 
 ---
 
-## 4. 快速上手
+## 4. 安全与供应链防投毒
+
+针对近期流行的 GGUF 供应链木马（文件末尾塞入远控木马 + 篡改 `chat_template` 诱导 Coding Agent 执行恶意命令）做了架构级与代码级防御：
+
+- **无 `chat_template` / 无 Jinja2 解释器**：`.ik4060` 仅内嵌数值权重、`config.json` 与 BPE 词表（`tokenizer.json`），对话模板硬编码在纯 C++（[`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)）中，权重文件无法注入任何指令或命令。
+- **严格防尾随夹带与越界校验**：[`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) 在加载阶段强制校验所有段无重叠、无未映射空洞（`>= 64 B`），并**直接拒绝任何 EOF 尾随多余字节**，彻底堵死“文件末尾偷藏木马”的攻击面。
+- **零 Pickle / 零 Python**：纯 C++ 直接从原版 `safetensors` 转换量化，从不加载 `edit.pt` 或任何外部 Python 脚本。
+- **完整 SHA-256 强校验**：[`start.bat`](start.bat) 下载后会自动校验 `ink4060-12g-tight.ik4060` 的完整 SHA-256（`702296d234255fdcc64f8439d806037c683a3d69be1fb1479e94f91e6faca6ac`），不一致直接拒绝启动。
+
+---
+
+## 5. 快速上手
 
 1. 从 [Releases](https://github.com/lzsnolimit/ink4060ti/releases) 下载 **`ink4060-v1.0.0-win-x64.zip`**（`~5.6 MiB`）。
 2. 解压到剩余空间 `≥ 30 GB` 的 SSD 目录（如 `D:\ink4060\`）。

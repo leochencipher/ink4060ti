@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_set>
 
 namespace ink4060 {
 
@@ -143,6 +144,12 @@ bool Ik4060ModelWeights::inspect(const std::string& path,
         if (err) *err = "Cannot open .ik4060 file: " + path;
         return false;
     }
+    const uint64_t fsz = file_size64(fp);
+    if (fsz < sizeof(Ik4060Header) || !seek64(fp, 0)) {
+        std::fclose(fp);
+        if (err) *err = "Truncated .ik4060 header";
+        return false;
+    }
     if (std::fread(&out_hdr, sizeof(out_hdr), 1, fp) != 1) {
         std::fclose(fp);
         if (err) *err = "Truncated .ik4060 header";
@@ -153,10 +160,31 @@ bool Ik4060ModelWeights::inspect(const std::string& path,
         if (err) *err = "Invalid .ik4060 magic or version";
         return false;
     }
+    auto span_in_bounds = [&](uint64_t off, uint64_t len) -> bool {
+        return off >= sizeof(Ik4060Header) && off <= fsz && len <= fsz - off;
+    };
     if (out_hdr.config_json_bytes == 0 || out_hdr.config_json_bytes > 16ULL * 1024 * 1024 ||
-        out_hdr.num_tensors > 100000u) {
+        !span_in_bounds(out_hdr.config_json_offset, out_hdr.config_json_bytes) ||
+        out_hdr.num_tensors > 100000u ||
+        out_hdr.data_offset > fsz) {
         std::fclose(fp);
         if (err) *err = "Corrupt .ik4060 header bounds";
+        return false;
+    }
+    const bool has_tok = (out_hdr.tokenizer_json_offset != 0 || out_hdr.tokenizer_json_bytes != 0);
+    if (has_tok) {
+        if (out_hdr.tokenizer_json_bytes == 0 ||
+            out_hdr.tokenizer_json_bytes > 128ULL * 1024 * 1024 ||
+            !span_in_bounds(out_hdr.tokenizer_json_offset, out_hdr.tokenizer_json_bytes)) {
+            std::fclose(fp);
+            if (err) *err = "Corrupt .ik4060 tokenizer span";
+            return false;
+        }
+    }
+    const uint64_t table_bytes = static_cast<uint64_t>(out_hdr.num_tensors) * sizeof(Ik4060TensorEntry);
+    if (out_hdr.num_tensors > 0 && !span_in_bounds(out_hdr.tensor_table_offset, table_bytes)) {
+        std::fclose(fp);
+        if (err) *err = "Corrupt .ik4060 tensor table bounds";
         return false;
     }
 
@@ -173,12 +201,107 @@ bool Ik4060ModelWeights::inspect(const std::string& path,
     }
 
     out_entries.resize(out_hdr.num_tensors);
-    if (!seek64(fp, out_hdr.tensor_table_offset) ||
-        std::fread(out_entries.data(), sizeof(Ik4060TensorEntry), out_hdr.num_tensors, fp) != out_hdr.num_tensors) {
-        std::fclose(fp);
-        if (err) *err = "Failed reading tensor table";
-        return false;
+    if (out_hdr.num_tensors > 0) {
+        if (!seek64(fp, out_hdr.tensor_table_offset) ||
+            std::fread(out_entries.data(), sizeof(Ik4060TensorEntry), out_hdr.num_tensors, fp) != out_hdr.num_tensors) {
+            std::fclose(fp);
+            if (err) *err = "Failed reading tensor table";
+            return false;
+        }
     }
+
+    // Strict integrity & anti-smuggling span verification:
+    // Verify every tensor header and confirm the entire file has zero overlaps,
+    // zero unmapped inter-section gaps (>= 64B), and zero trailing bytes past EOF.
+    struct Span {
+        uint64_t start;
+        uint64_t end;
+    };
+    std::vector<Span> spans;
+    spans.reserve(4 + out_entries.size());
+    spans.push_back({0, sizeof(Ik4060Header)});
+    spans.push_back({out_hdr.config_json_offset, out_hdr.config_json_offset + out_hdr.config_json_bytes});
+    if (has_tok) {
+        spans.push_back({out_hdr.tokenizer_json_offset, out_hdr.tokenizer_json_offset + out_hdr.tokenizer_json_bytes});
+    }
+    if (out_hdr.num_tensors > 0) {
+        spans.push_back({out_hdr.tensor_table_offset, out_hdr.tensor_table_offset + table_bytes});
+    }
+
+    std::unordered_set<std::string> seen_names;
+    seen_names.reserve(out_entries.size());
+    for (const auto& e : out_entries) {
+        if (e.name[0] == '\0' || std::memchr(e.name, '\0', sizeof(e.name)) == nullptr) {
+            std::fclose(fp);
+            if (err) *err = "Invalid non-NUL-terminated tensor name in .ik4060 table";
+            return false;
+        }
+        if (!seen_names.emplace(e.name).second) {
+            std::fclose(fp);
+            if (err) *err = "Duplicate tensor name in .ik4060 table: " + std::string(e.name);
+            return false;
+        }
+        if (static_cast<uint32_t>(e.qtype) > static_cast<uint32_t>(QuantType::MXFP8) || e.ndim > 4u) {
+            std::fclose(fp);
+            if (err) *err = "Invalid tensor quantization metadata: " + std::string(e.name);
+            return false;
+        }
+        if (e.data_offset < out_hdr.data_offset || (e.data_offset % kIk4060Align) != 0 ||
+            !span_in_bounds(e.data_offset, e.data_bytes)) {
+            std::fclose(fp);
+            if (err) *err = "Out-of-bounds or unaligned tensor span: " + std::string(e.name);
+            return false;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (e.sub_offset[k] > e.data_bytes) {
+                std::fclose(fp);
+                if (err) *err = "Invalid tensor sub_offset: " + std::string(e.name);
+                return false;
+            }
+        }
+        spans.push_back({e.data_offset, e.data_offset + e.data_bytes});
+    }
+
+    std::sort(spans.begin(), spans.end(), [](const Span& a, const Span& b) {
+        return (a.start != b.start) ? (a.start < b.start) : (a.end < b.end);
+    });
+    uint64_t covered_end = spans[0].end;
+    for (size_t i = 1; i < spans.size(); ++i) {
+        if (spans[i].start < covered_end) {
+            std::fclose(fp);
+            if (err) *err = "Overlapping sections detected in .ik4060 file";
+            return false;
+        }
+        if (spans[i].start - covered_end >= kIk4060Align) {
+            std::fclose(fp);
+            if (err) *err = "Unexpected unmapped gap in .ik4060 file (anti-smuggling check)";
+            return false;
+        }
+        covered_end = std::max(covered_end, spans[i].end);
+    }
+
+    if (fsz > covered_end) {
+        const uint64_t trailing = fsz - covered_end;
+        if (trailing >= kIk4060Align) {
+            std::fclose(fp);
+            if (err) *err = "Trailing payload bytes detected after .ik4060 EOF";
+            return false;
+        }
+        uint8_t tail_pad[64] = {};
+        if (!seek64(fp, covered_end) || std::fread(tail_pad, 1, static_cast<size_t>(trailing), fp) != trailing) {
+            std::fclose(fp);
+            if (err) *err = "Failed reading .ik4060 EOF padding";
+            return false;
+        }
+        for (uint64_t i = 0; i < trailing; ++i) {
+            if (tail_pad[i] != 0) {
+                std::fclose(fp);
+                if (err) *err = "Non-zero trailing bytes detected after .ik4060 EOF";
+                return false;
+            }
+        }
+    }
+
     std::fclose(fp);
     return true;
 }
@@ -190,6 +313,12 @@ bool Ik4060ModelWeights::extract_embedded_tokenizer_json(const std::string& path
     FILE* fp = fopen_utf8(path, "rb");
     if (!fp) {
         if (err) *err = "Cannot open .ik4060 file: " + path;
+        return false;
+    }
+    const uint64_t fsz = file_size64(fp);
+    if (fsz < sizeof(Ik4060Header) || !seek64(fp, 0)) {
+        std::fclose(fp);
+        if (err) *err = "Truncated .ik4060 header";
         return false;
     }
     Ik4060Header hdr{};
@@ -208,7 +337,10 @@ bool Ik4060ModelWeights::extract_embedded_tokenizer_json(const std::string& path
         if (err) *err = "No embedded tokenizer.json in .ik4060 file (pass --tokenizer <path>)";
         return false;
     }
-    if (hdr.tokenizer_json_bytes > 128ULL * 1024 * 1024) {
+    if (hdr.tokenizer_json_bytes > 128ULL * 1024 * 1024 ||
+        hdr.tokenizer_json_offset < sizeof(Ik4060Header) ||
+        hdr.tokenizer_json_offset > fsz ||
+        hdr.tokenizer_json_bytes > fsz - hdr.tokenizer_json_offset) {
         std::fclose(fp);
         if (err) *err = "Embedded tokenizer.json size out of bounds";
         return false;

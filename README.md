@@ -8,10 +8,10 @@
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Verified-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-Untested%20%2F%20Theoretical-d97706?style=flat-square&logo=nvidia)](#1-supported-devices)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#4-quick-start)
+[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-quick-start)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
-[English](README.md) · [简体中文](README_ZH.md) | [Quick Start](#4-quick-start) · [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Quantization Loss](#3-quantization-precision--loss-vs-original)
+[English](README.md) · [简体中文](README_ZH.md) | [Quick Start](#5-quick-start) · [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Quantization Loss](#3-quantization-precision--loss-vs-original) · [Security](#4-security--supply-chain-integrity)
 
 </div>
 
@@ -75,7 +75,18 @@ Derived from [`nokeepai/Inkling-2-Mini-Unbound`](https://huggingface.co/nokeepai
 
 ---
 
-## 4. Quick Start
+## 4. Security & Supply-Chain Integrity
+
+Designed against recent GGUF supply-chain attacks (appended trailing malware payloads & poisoned Jinja2 `chat_template` prompts targeting Coding Agents):
+
+- **No `chat_template` / No Jinja2 Interpreter**: `.ik4060` stores only tensors, numeric `config.json`, and BPE vocab (`tokenizer.json`). Chat formatting is hardcoded in pure C++ ([`bpe_tokenizer.cpp`](src/tokenizer/bpe_tokenizer.cpp)) — weight files cannot inject prompt templates or shell commands.
+- **Strict Anti-Trailing-Payload Loader**: [`ik4060_loader.cpp`](src/format/ik4060_loader.cpp) audits all binary spans at load time and rejects overlapping sections, unmapped gaps (`>= 64 B`), out-of-bounds offsets, or **any trailing bytes past EOF**.
+- **Zero Pickle / Zero Python**: Quantized in pure C++ strictly from `safetensors` (`edit.pt` and Python scripts are never loaded).
+- **Pinned SHA-256 Verification**: [`start.bat`](start.bat) verifies the full SHA-256 of `ink4060-12g-tight.ik4060` (`702296d234255fdcc64f8439d806037c683a3d69be1fb1479e94f91e6faca6ac`) before launch.
+
+---
+
+## 5. Quick Start
 
 1. Download **`ink4060-v1.0.0-win-x64.zip`** (`~5.6 MiB`) from [Releases](https://github.com/lzsnolimit/ink4060ti/releases).
 2. Extract to an SSD folder with `≥ 30 GB` free space (e.g. `D:\ink4060\`).
