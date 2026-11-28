@@ -1,0 +1,140 @@
+cmake_minimum_required(VERSION 3.24)
+# Dual sweet-spot GPU build: RTX 4060 Ti 16G (Ada sm_89) + RTX 5060 Ti 16G (Blackwell sm_120a)
+set(CMAKE_CUDA_ARCHITECTURES "89;120a" CACHE STRING "CUDA architectures (Ada sm_89 + Blackwell sm_120a)")
+project(ink4060 LANGUAGES CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
+option(INK4060_STATIC_RUNTIME "Statically link MSVC CRT (/MT) and cudart_static for portable zero-CUDA-Toolkit Release" OFF)
+if (INK4060_STATIC_RUNTIME AND MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+find_package(CUDAToolkit REQUIRED)
+
+set(INK4060_CUDART_LIB CUDA::cudart)
+if (INK4060_STATIC_RUNTIME)
+    set(INK4060_CUDART_LIB CUDA::cudart_static)
+endif()
+
+# Core C++20 engine library (config, sampling, dynamic KV pool, 3-tier prefix/SSD cache, .ik4060 loader, BPE tokenizer, vision CPU, protocol/log utils)
+add_library(ink4060_core STATIC
+    src/core/config.cpp
+    src/core/sampling.cpp
+    src/cache/kv_pool.cpp
+    src/cache/ssd_cache.cpp
+    src/cache/prefix_cache.cpp
+    src/engine/vision_cpu.cpp
+    src/format/ik4060_loader.cpp
+    src/server/protocol_utils.cpp
+    src/server/request_log.cpp
+    src/tokenizer/bpe_tokenizer.cpp
+)
+target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if (WIN32)
+    target_link_libraries(ink4060_core PUBLIC windowscodecs ole32)
+endif()
+target_compile_options(ink4060_core PRIVATE
+    $<$<CXX_COMPILER_ID:MSVC>:/O2 /W4 /wd4819>
+    $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -Wall -Wextra>
+)
+
+# CUDA backend, dual sm_89 + sm_120a kernels (exact IEEE-754 math: NO --use_fast_math),
+# WDDM CUDA Graph + L2 persistence, full 48-visit ModelRunner, DSpark Block-8 drafter,
+# and OpenAI+Anthropic HTTP/SSE server with embedded Management Web UI
+add_library(ink4060_cuda STATIC
+    src/cache/cuda_backend.cu
+    kernels/ink4060_kernels.cu
+    kernels/ink4060_phase4_kernels.cu
+    kernels/ink4060_dspark_kernels.cu
+    kernels/ink4060_vision_kernels.cu
+    src/engine/cuda_graph.cpp
+    src/engine/model_runner.cpp
+    src/engine/dspark.cpp
+    src/engine/vision.cpp
+    src/server/http_server.cpp
+)
+target_include_directories(ink4060_cuda PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+)
+target_link_libraries(ink4060_cuda PUBLIC ink4060_core ${INK4060_CUDART_LIB})
+if (WIN32)
+    target_link_libraries(ink4060_cuda PUBLIC ws2_32 shell32)
+endif()
+target_compile_options(ink4060_cuda PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /W4 /wd4819>
+)
+if (INK4060_STATIC_RUNTIME AND MSVC)
+    target_compile_options(ink4060_cuda PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/MT>
+    )
+endif()
+
+# Step 0: Hardware probe (GDDR6 BW, 32 MB L2 pinning, WDDM CUDA Graph)
+add_executable(ink4060_probe kernels/probe_sm89.cu)
+set_target_properties(ink4060_probe PROPERTIES CUDA_SEPARABLE_COMPILATION OFF)
+target_compile_options(ink4060_probe PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/O2 /wd4819>
+)
+target_link_libraries(ink4060_probe PRIVATE ${INK4060_CUDART_LIB})
+
+# Step 1a: Core + Priority-B cache unit tests & host baseline
+add_executable(ink4060_test_core_cache tests/test_core_cache.cpp)
+target_link_libraries(ink4060_test_core_cache PRIVATE ink4060_core)
+
+# Step 1b: Real CUDA VRAM <-> Pinned Host RAM parking/promotion test & PCIe baseline
+add_executable(ink4060_test_cuda_cache tests/test_cuda_cache_sm89.cu)
+target_link_libraries(ink4060_test_cuda_cache PRIVATE ink4060_cuda)
+
+# Step 2: Native C++20 multithreaded streaming IK4060-12G quantizer
+add_executable(ink4060_quantize tools/quantize_ik4060.cpp)
+target_link_libraries(ink4060_quantize PRIVATE ink4060_core)
+
+# Step 2b: Real .ik4060 container integrity & slab layout verifier
+add_executable(ink4060_test_inspect tests/test_inspect_ik4060.cpp)
+target_link_libraries(ink4060_test_inspect PRIVATE ink4060_core)
+
+# Step 3: Kernel contract verification & microbenchmark suite
+add_executable(ink4060_test_kernels tests/test_kernels_sm89.cu)
+target_link_libraries(ink4060_test_kernels PRIVATE ink4060_cuda)
+
+# Step 4a: Native C++20 BPE Tokenizer & Chat Template verification suite
+add_executable(ink4060_test_tokenizer tests/test_tokenizer.cpp)
+target_link_libraries(ink4060_test_tokenizer PRIVATE ink4060_core)
+
+# Step 4b: Miniature full-topology 48-visit CPU-vs-GPU E2E parity + Graph/L2/Priority-B proof
+add_executable(ink4060_test_e2e_mini tests/test_e2e_mini.cu)
+target_link_libraries(ink4060_test_e2e_mini PRIVATE ink4060_cuda)
+
+# Step 4c: Standalone full-model CLI inference, Phase 4 & DSpark benchmark runner
+add_executable(ink4060_cli tools/ink4060_cli.cpp)
+target_link_libraries(ink4060_cli PRIVATE ink4060_cuda)
+
+# Step 5: Native C++20 OpenAI + Anthropic HTTP/SSE server + Management Web UI
+add_executable(ink4060_server tools/ink4060_server.cpp)
+target_link_libraries(ink4060_server PRIVATE ink4060_cuda)
+
+# Step 5b: HTTP/UTF-8/Chunked/Top-P/Auto-VRAM-Budget unit test suite
+add_executable(ink4060_test_server_http tests/test_server_http.cpp)
+target_link_libraries(ink4060_test_server_http PRIVATE ink4060_cuda)
+
+# Step 5c: Pure C++20 Vision CPU / Protocols / Parser / Sampling / RequestLogStore / Config unit test suite
+add_executable(ink4060_test_protocols tests/test_request_log_and_protocols.cpp)
+target_link_libraries(ink4060_test_protocols PRIVATE ink4060_core)
+
+# CTest registration (all self-contained unit tests run on a fresh git clone with ZERO external model/ref files)
+enable_testing()
+add_test(NAME core_cache COMMAND ink4060_test_core_cache)
+add_test(NAME tokenizer COMMAND ink4060_test_tokenizer)
+add_test(NAME protocols_and_logs COMMAND ink4060_test_protocols)
+add_test(NAME server_http COMMAND ink4060_test_server_http)
+add_test(NAME cuda_cache COMMAND ink4060_test_cuda_cache)
+add_test(NAME kernels_sm89 COMMAND ink4060_test_kernels)
+add_test(NAME e2e_mini COMMAND ink4060_test_e2e_mini)

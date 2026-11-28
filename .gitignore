@@ -1,0 +1,43 @@
+# Build outputs & binaries
+build/
+build-*/
+dist/
+*.exe
+*.dll
+*.lib
+*.exp
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.pdb
+*.ilk
+*.dSYM/
+
+# Weights, caches, logs & runtime artifacts
+weights/
+kv_cache/
+kv_cache_*/
+logs/
+v1_e2e_tmp/
+*.ik4060
+*.safetensors
+*.part
+*.log
+*.err
+ink4060.config.json
+test_mini_roundtrip.ik4060
+test_cuda_loader.ik4060
+
+# Third-party reference code & dev-only remote sync scripts
+docs/ref/
+scripts/sync_win.sh
+
+# OS / IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

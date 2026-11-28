@@ -1,0 +1,306 @@
+#pragma once
+
+#include "cache/cuda_backend.hpp"
+#include "cache/kv_pool.hpp"
+#include "cache/prefix_cache.hpp"
+#include "core/config.hpp"
+#include "core/sampling.hpp"
+#include "engine/cuda_graph.hpp"
+#include "engine/vision.hpp"
+#include "format/ik4060_loader.hpp"
+#include "kernels/ink4060_kernels.cuh"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ink4060 {
+
+struct RunnerConfig {
+    int max_prefill_chunk = 1024;  // Compact aliased scratch keeps chunk=1024 at ~153-192 MiB!
+    int max_seq_len = 131072;      // max block_table entries = max_seq_len / 16
+    bool use_cuda_graph = true;
+    bool use_l2_pinning = true;
+    bool enable_dspark = false;    // allocates ~39 MiB extra scratch for DSpark taps + Block-8 verify rewind
+};
+
+struct RunnerTimings {
+    double prefill_ms = 0.0;
+    double decode_ms = 0.0;
+    int prefill_tokens = 0;
+    int reused_tokens = 0;
+    int decode_tokens = 0;
+};
+
+struct ControllerWeights {
+    const LoadedTensor* down = nullptr;
+    const LoadedTensor* forget = nullptr;
+    const LoadedTensor* gain = nullptr;
+};
+
+struct LayerWeights {
+    const LoadedTensor* wq_du = nullptr;
+    const LoadedTensor* wk_dv = nullptr;
+    const LoadedTensor* wv_dv = nullptr;
+    const LoadedTensor* wo_ud = nullptr;
+    const LoadedTensor* gate_attn = nullptr;
+    const LoadedTensor* wr_du = nullptr;
+
+    const LoadedTensor* attn_sink_proj = nullptr;
+    const LoadedTensor* q_l2_clip_scale = nullptr;
+    const LoadedTensor* rel_l2_clip_scale = nullptr;
+    const LoadedTensor* rel_logits_proj = nullptr;
+
+    const LoadedTensor* attn_sconv_w = nullptr;
+    const LoadedTensor* mlp_sconv_w = nullptr;
+    const LoadedTensor* k_sconv_w = nullptr;      // .weight (local) or .static_w (global)
+    const LoadedTensor* k_sconv_proj = nullptr;   // .weight_proj (global only)
+    const LoadedTensor* v_sconv_w = nullptr;      // .weight (local) or .static_w (global)
+    const LoadedTensor* v_sconv_proj = nullptr;   // .weight_proj (global only)
+
+    const LoadedTensor* attn_norm = nullptr;      // local only
+    const LoadedTensor* q_input_norm = nullptr;   // global only
+    const LoadedTensor* k_input_norm = nullptr;   // global only
+    const LoadedTensor* v_input_norm = nullptr;   // global only
+    const LoadedTensor* mlp_norm = nullptr;
+
+    const LoadedTensor* moe_gate_w = nullptr;
+    const LoadedTensor* moe_gate_b = nullptr;
+    const LoadedTensor* moe_w13 = nullptr;
+    const LoadedTensor* moe_w2 = nullptr;
+
+    bool has_controllers = false;
+    ControllerWeights ctrl_attn;
+    ControllerWeights ctrl_k;
+    ControllerWeights ctrl_v;
+    ControllerWeights ctrl_mlp;
+};
+
+class ModelRunner {
+public:
+    ModelRunner() = default;
+    ~ModelRunner();
+
+    ModelRunner(const ModelRunner&) = delete;
+    ModelRunner& operator=(const ModelRunner&) = delete;
+
+    // Bind loaded .ik4060 weights + DynamicKvPool + CUDA stream and allocate scratch workspaces.
+    bool init(const Ik4060ModelWeights& weights,
+              DynamicKvPool& kv_pool,
+              std::shared_ptr<CudaMemoryBackend> cuda_backend,
+              const RunnerConfig& rcfg,
+              std::string* err = nullptr);
+
+    void shutdown();
+
+    // Runtime toggles for A/B benchmarking (CUDA Graph & 32 MB L2 Persistent Pinning).
+    void set_cuda_graph(bool enabled);
+    bool cuda_graph_enabled() const { return rcfg_.use_cuda_graph; }
+    bool set_l2_pinning(bool enabled, std::string* err = nullptr);
+    bool l2_pinning_enabled() const { return l2_ctrl_.is_enabled(); }
+    size_t l2_pinned_bytes() const { return l2_ctrl_.pinned_bytes(); }
+    void* scratch_slab() const { return scratch_slab_; }
+    size_t scratch_vram_bytes() const { return scratch_bytes_; }
+    size_t graph_num_nodes() const;
+    size_t verify_graph_num_nodes(int count = 5) const;
+    void set_prefix_cache(PrefixCache* pc) { prefix_cache_ = pc; }
+    cudaStream_t stream() const { return stream_; }
+
+    // Prefill `tokens[0..tokens.size()-1]` starting at `seq.num_tokens`.
+    // Advances `seq.num_tokens` and `slot->current_pos`.
+    // Optional `image_embeds` injects visual embeddings at matching absolute token positions.
+    // If `out_last_logits` != nullptr, copies the final token's FP32 logits [unpadded_vocab_size] to host.
+    // Returns greedy Top-1 next token ID (if `compute_logits` is true), or -1 if `compute_logits` is false.
+    bool prefill(SequenceKvState& seq,
+                 const int32_t* tokens,
+                 int num_tokens,
+                 bool compute_logits,
+                 int32_t* out_next_token,
+                 std::vector<float>* out_last_logits = nullptr,
+                 std::string* err = nullptr,
+                 const std::vector<ImageEmbedSpan>* image_embeds = nullptr);
+
+    // Prefill with per-chunk DSpark tap callback: cb(d_taps_bf16 [chunk, 4, C], pos0, chunk).
+    using TapChunkCallback = std::function<bool(const __nv_bfloat16*, int, int, std::string*)>;
+    bool prefill_with_taps(SequenceKvState& seq,
+                           const int32_t* tokens,
+                           int num_tokens,
+                           bool compute_logits,
+                           const TapChunkCallback& tap_cb,
+                           int32_t* out_next_token,
+                           std::vector<float>* out_last_logits = nullptr,
+                           std::string* err = nullptr,
+                           const std::vector<ImageEmbedSpan>* image_embeds = nullptr);
+
+    // Single-token decode step at position `seq.num_tokens` for `token_id`.
+    // Uses WDDM CUDA Graph when enabled; advances `seq.num_tokens` by 1.
+    bool decode_step(SequenceKvState& seq,
+                     int32_t token_id,
+                     const SamplingParams& sp,
+                     int32_t* out_next_token,
+                     std::vector<float>* out_logits = nullptr,
+                     std::string* err = nullptr,
+                     const std::unordered_map<int32_t, int>* token_counts = nullptr);
+
+    // DSpark Block-K verification (count <= 8, tokens[0]=anchor, tokens[1..count-1]=drafts).
+    // Performs exact ShortConv + SWA-1024 + Global KV rewind on partial rejection!
+    // Emits `out_emitted_tokens` (length = accepted_drafts + 1 bonus token = out_accepted_kv_count).
+    // On return, `d_tap_buf()` holds the committed tokens' 4 target taps [out_accepted_kv_count, 4, C] on GPU.
+    bool verify_block(SequenceKvState& seq,
+                      const int32_t* tokens,
+                      int count,
+                      const SamplingParams& sp,
+                      const std::vector<std::vector<float>>* draft_probs,
+                      int* out_accepted_kv_count,
+                      std::vector<int32_t>* out_emitted_tokens,
+                      std::string* err = nullptr);
+
+    const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
+
+    // Convenience: evaluate negative log-likelihood / teacher-forced logits over a sequence.
+    bool eval_perplexity(SequenceKvState& seq,
+                         const std::vector<int32_t>& tokens,
+                         double& out_ppl,
+                         double& out_avg_nll,
+                         std::string* err = nullptr);
+
+    // Diagnostic: CUDA-event per-component timing breakdown over all 48 visits for `rows` tokens.
+    bool profile_forward(SequenceKvState& seq,
+                         const int32_t* tokens,
+                         int rows,
+                         std::string* err = nullptr);
+
+    // Deterministic host temperature + top-k + min-p + top-p + repetition/presence/frequency penalty sampler.
+    static void compute_sampling_probs(const float* logits, int vocab_size, float temperature, float top_p,
+                                       std::vector<float>& out_probs);
+    static void compute_sampling_probs(const float* logits, int vocab_size, const SamplingParams& sp,
+                                       std::vector<float>& out_probs,
+                                       const std::unordered_map<int32_t, int>* token_counts = nullptr);
+    static int32_t sample_logits_host(const float* logits, int vocab_size, const SamplingParams& sp,
+                                      uint64_t step_salt,
+                                      const std::unordered_map<int32_t, int>* token_counts = nullptr);
+
+private:
+    bool bind_weights(std::string* err);
+    bool alloc_scratch(std::string* err);
+    void free_scratch();
+
+    void launch_linear(const __nv_bfloat16* x,
+                       const LoadedTensor* w,
+                       __nv_bfloat16* out_bf16,
+                       float* out_fp32,
+                       int rows, int N, int K,
+                       cudaStream_t stream) const;
+
+    void enqueue_48_visits(int rows,
+                           int pos0,
+                           bool use_decode_meta,
+                           bool compute_logits,
+                           bool collect_taps,
+                           bool verify_all_rows,
+                           ActiveLocalSlot* slot,
+                           cudaStream_t stream,
+                           bool use_verify_meta = false,
+                           bool skip_embed_norm = false);
+
+    bool ensure_seq_blocks(SequenceKvState& seq, int target_tokens);
+    void upload_block_table(const SequenceKvState& seq, cudaStream_t stream);
+    void lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream);
+
+    const Ik4060ModelWeights* weights_ = nullptr;
+    DynamicKvPool* kv_pool_ = nullptr;
+    PrefixCache* prefix_cache_ = nullptr;
+    std::shared_ptr<CudaMemoryBackend> cuda_backend_;
+    InklingConfig cfg_;
+    RunnerConfig rcfg_;
+    cudaStream_t stream_ = nullptr;
+
+    // Bound global weights
+    const LoadedTensor* t_embed_ = nullptr;
+    const LoadedTensor* t_embed_norm_ = nullptr;
+    const LoadedTensor* t_output_query_ = nullptr;
+    const LoadedTensor* t_cross_pass_q_ = nullptr;
+    const LoadedTensor* t_cross_pass_kv_q_ = nullptr;
+    const LoadedTensor* t_final_norm_ = nullptr;
+    const LoadedTensor* t_unembed_ = nullptr;
+    std::vector<const LoadedTensor*> t_attn_queries_;
+    std::vector<const LoadedTensor*> t_mlp_queries_;
+    std::vector<LayerWeights> layers_;
+
+    // L2 persistence & per-resident-slot CUDA Graphs (zero recapture across virtual slots!)
+    L2PersistController l2_ctrl_;
+    std::vector<std::unique_ptr<DecodeCudaGraph>> decode_graphs_;
+    std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 9>> verify_graphs_;
+
+    // Device scratch slab & typed pointers
+    uint8_t* scratch_slab_ = nullptr;
+    size_t scratch_bytes_ = 0;
+
+    // Host-pinned tiny staging buffers for zero-stall decode H2D/D2H
+    __nv_bfloat16* h_embed_stage_ = nullptr;
+    DecodeStepMeta* h_meta_stage_ = nullptr;
+    int32_t* h_top1_id_stage_ = nullptr;
+    int32_t* h_verify_top1_ids_ = nullptr;
+    int32_t* h_block_table_stage_ = nullptr;
+    int max_blocks_ = 0;
+
+    // Scratch views inside scratch_slab_
+    __nv_bfloat16* d_embed_in_ = nullptr;        // [B, C] (aliased with d_uq_)
+    __nv_bfloat16* d_blocks_[8] = {};            // max_phys_blocks * [B, C]
+    __nv_bfloat16* d_partial_bf16_ = nullptr;    // [B, C]
+    float* d_resid_fp32_ = nullptr;              // [B, C]
+    __nv_bfloat16* d_msg_bank0_ = nullptr;       // [B, C] snapshot of core bank 0
+    __nv_bfloat16* d_msg_bank1_ = nullptr;       // [B, C] snapshot of core bank 1
+    float* d_ar_out_ = nullptr;                  // [3, B, C]
+    float* d_msg_single_ = nullptr;              // [B, C] on-the-fly single-role message (L2-hot!)
+    float* d_gated_tmp_ = nullptr;               // [B, C] single controller gate output
+    __nv_bfloat16* d_zeta_ = nullptr;            // [B, rank]
+    __nv_bfloat16* d_ctrl_in_ = nullptr;         // [B, 2 * C] normalized concat for TC gate_down
+    __nv_bfloat16* d_uq_ = nullptr;              // [B, C]
+    __nv_bfloat16* d_uk_ = nullptr;              // [B, C]
+    __nv_bfloat16* d_uv_ = nullptr;              // [B, C]
+    __nv_bfloat16* d_q_raw_ = nullptr;           // [B, q_width]
+    __nv_bfloat16* d_k_raw_ = nullptr;           // [B, kv_width]
+    __nv_bfloat16* d_v_raw_ = nullptr;           // [B, kv_width]
+    __nv_bfloat16* d_k_conv_ = nullptr;          // [B, kv_width]
+    __nv_bfloat16* d_v_conv_ = nullptr;          // [B, kv_width]
+    float* d_k_dyn_ = nullptr;                   // [B, kv_heads * 4]
+    float* d_v_dyn_ = nullptr;                   // [B, kv_heads * 4]
+    __nv_bfloat16* d_rel_raw_ = nullptr;         // [B, heads * d_rel]
+    __nv_bfloat16* d_rel_tab_ = nullptr;         // [B, heads * rel_extent]
+    __nv_bfloat16* d_gate_buf_ = nullptr;        // [B, q_width]
+    __nv_bfloat16* d_sink_buf_ = nullptr;        // [B, heads]
+    __nv_bfloat16* d_attn_out_ = nullptr;        // [B, q_width]
+    __nv_bfloat16* d_proj_out_ = nullptr;        // [B, C]
+    float* d_attn_part_o_ = nullptr;             // [heads, kAttnMaxSplits, 128]
+    float2* d_attn_part_ml_ = nullptr;           // [heads, kAttnMaxSplits]
+    float* d_router_scores_ = nullptr;           // [B, E]
+    int32_t* d_moe_pick_ = nullptr;              // [B, top_k]
+    float* d_moe_wts_ = nullptr;                 // [B, top_k]
+    int32_t* d_moe_items_ = nullptr;             // [3 * max_items]
+    int32_t* d_moe_members_ = nullptr;           // [B * top_k]
+    int32_t* d_moe_item_count_ = nullptr;        // [1]
+    __nv_bfloat16* d_moe_act_ = nullptr;         // [B * top_k, M]
+    __nv_bfloat16* d_moe_w2_ = nullptr;          // [B * top_k, C]
+    __nv_bfloat16* d_moe_out_ = nullptr;         // [B, C]
+    float* d_logits_ = nullptr;                  // [unpadded_vocab_size]
+    float* d_top1_val_ = nullptr;                // [1]
+    int32_t* d_top1_id_ = nullptr;               // [1]
+    DecodeStepMeta* d_step_meta_ = nullptr;      // [1]
+    int32_t* d_block_table_ = nullptr;           // [max_blocks]
+    uint8_t* d_swa_chunk_kv_ = nullptr;          // [B, kv_heads * 208] linear staging for SWA prefill
+
+    // Optional DSpark tap & Block-8 verify rewind scratch (allocated only when rcfg_.enable_dspark)
+    __nv_bfloat16* d_tap_buf_ = nullptr;         // [B, 4, C] target taps at visits 5, 23, 41, 48
+    uint8_t* d_swa_backup_ = nullptr;            // [40, 8, kv_heads * 208] SWA backup before Block-8 verify
+    __nv_bfloat16* d_verify_sconv_x_ = nullptr;  // [48, 8 * (2*C + 2*KV)] pre-conv inputs for exact rewind
+    float* d_verify_logits_ = nullptr;           // [8, VOCAB] FP32 verify logits
+    float* d_verify_top1_val_ = nullptr;         // [8]
+    int32_t* d_verify_top1_id_ = nullptr;        // [8]
+};
+
+}  // namespace ink4060

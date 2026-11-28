@@ -1,0 +1,305 @@
+#pragma once
+
+#include "cache/kv_pool.hpp"
+#include "cache/prefix_cache.hpp"
+#include "core/config.hpp"
+#include "engine/dspark.hpp"
+#include "engine/model_runner.hpp"
+#include "engine/vision.hpp"
+#include "server/protocol_utils.hpp"
+#include "server/request_log.hpp"
+#include "tokenizer/bpe_tokenizer.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace ink4060 {
+
+struct ServerConfig {
+    std::string host = "127.0.0.1";
+    int port = 18088;
+    std::string model_id = "ink4060-inkling-2-mini";
+    std::string default_reasoning_effort = "none";
+    bool default_use_dspark = true;
+    int prefill_chunk_tokens = 1024;
+    int max_total_context_tokens = 0;  // 0 => auto-derived from DynamicKvPool capacity (ZERO fixed --parallel cap!)
+
+    // Personal self-hosted settings & UI metadata
+    bool allow_lan = false;
+    std::string api_key;
+    std::string config_path;           // <app_dir>/ink4060.config.json
+    std::string kv_quant_label = "k4v4";
+    std::string gpu_name;
+};
+
+struct RequestTimings {
+    int prompt_tokens = 0;
+    int reused_tokens = 0;
+    int completion_tokens = 0;
+    double prompt_ms = 0.0;
+    double predicted_ms = 0.0;
+    uint64_t draft_proposed = 0;
+    uint64_t draft_accepted = 0;
+    bool used_dspark = false;
+    std::string matched_stop_sequence;
+};
+
+struct InferenceRequest {
+    uint64_t id = 0;
+    bool is_chat = true;
+    bool stream = false;
+    bool use_dspark = true;
+    int max_tokens = 256;
+    SamplingParams sampling{};
+    std::vector<int32_t> prompt_ids;
+    std::vector<int32_t> cache_key_ids;  // same as prompt_ids except image spans carry unique image-hash keys for PrefixCache!
+    struct PendingImage {
+        int start_pos = 0;
+        int expected_tokens = 0;
+        RgbImage rgb;
+    };
+    std::vector<PendingImage> images;
+    int system_prefix_aligned = 0;  // 16-tok aligned end of system prompt (for cross-request reuse)
+    std::vector<std::string> stop_strings;
+    std::atomic<bool> cancelled{false};  // Immediate GPU cancel on client disconnect!
+
+    // Callback invoked on each emitted piece (or on completion/error).
+    // Returns false if the client closed the connection.
+    std::function<bool(const std::string& text_delta, bool finished,
+                       const std::string& finish_reason,
+                       const RequestTimings& timings,
+                       const std::string& error)> on_event;
+};
+
+struct ServerMetricsSnapshot {
+    uint64_t total_requests = 0;
+    uint64_t completed_requests = 0;
+    uint64_t failed_requests = 0;
+    size_t active_requests = 0;
+    size_t queued_requests = 0;
+    size_t active_context_tokens = 0;
+    size_t max_context_tokens = 0;
+    uint64_t total_prompt_tokens = 0;
+    uint64_t total_reused_tokens = 0;
+    uint64_t total_generated_tokens = 0;
+    uint64_t total_images_encoded = 0;
+    bool vision_available = false;
+    double last_prefill_tps = 0.0;
+    double last_decode_tps = 0.0;
+    DSparkStats dspark_stats{};
+    KvPoolStats kv_stats{};
+    PrefixCacheStats prefix_stats{};
+    double vram_used_mib = 0.0;
+    double vram_total_mib = 0.0;
+};
+
+// Continuous dynamic total-context-pool scheduler (ZERO fixed --parallel cap!).
+// Admits arbitrary concurrent requests as long as sum(active_tokens) <= max_total_context_tokens,
+// sharing resident VRAM execution slots via VirtualLocalSlot multiplexing + PrefixCache RAM parking.
+class ContinuousScheduler {
+public:
+    ContinuousScheduler(ModelRunner& runner,
+                        DSparkDrafter* drafter,
+                        DynamicKvPool& pool,
+                        PrefixCache& pcache,
+                        const BpeTokenizer& tok,
+                        const InklingConfig& cfg,
+                        const ServerConfig& scfg,
+                        VisionEncoder* vision = nullptr);
+    ~ContinuousScheduler();
+
+    ContinuousScheduler(const ContinuousScheduler&) = delete;
+    ContinuousScheduler& operator=(const ContinuousScheduler&) = delete;
+
+    void start();
+    void stop();
+
+    uint64_t allocate_request_id() { return next_req_id_.fetch_add(1); }
+    size_t max_context_tokens() const { return max_context_tokens_; }
+    const InklingConfig& config() const { return cfg_; }
+    bool has_vision() const { return vision_ != nullptr && vision_->is_available(); }
+    int max_image_tokens() const {
+        return VisionEncoder::max_tokens_for_scratch(runner_.scratch_vram_bytes(), 1024);
+    }
+
+    uint64_t enqueue(std::shared_ptr<InferenceRequest> req);
+    ServerMetricsSnapshot metrics() const;
+
+private:
+    struct ActiveJob {
+        std::shared_ptr<InferenceRequest> req;
+        SequenceKvState seq{};
+        DSparkSeqState dseq{};
+        bool use_dspark = false;
+        bool prefill_done = false;
+        bool resuming_prefill = false;
+        bool sys_ckpt_saved = false;
+        int prefill_cursor = 0;
+        int32_t next_token = -1;
+        std::vector<int32_t> all_tokens;
+        std::vector<int32_t> all_cache_keys;
+        std::unordered_map<int32_t, int> token_counts;  // populated only when repetition/presence/frequency penalties active
+        std::vector<ImageEmbedSpan> image_embeds;
+        std::vector<uint8_t> encoded_image_flags;
+        std::string generated_text;
+        std::string pending_utf8;
+        size_t emitted_text_len = 0;
+        size_t max_stop_len = 0;
+        RequestTimings timings{};
+        std::chrono::steady_clock::time_point prefill_t0{};
+        std::chrono::steady_clock::time_point decode_t0{};
+        bool decode_started = false;
+    };
+
+    void worker_loop();
+    size_t reserved_blocks_for_job(const ActiveJob& j) const;
+    size_t reserved_blocks_for_request(const InferenceRequest& req) const;
+    void try_admit_locked(std::vector<std::unique_ptr<ActiveJob>>& active,
+                          std::deque<std::unique_ptr<ActiveJob>>& paused);
+    bool ensure_vram_headroom(std::vector<std::unique_ptr<ActiveJob>>& active,
+                              std::deque<std::unique_ptr<ActiveJob>>& paused,
+                              size_t& active_idx,
+                              size_t need_blocks);
+    bool emit_delta_with_stop_and_utf8(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
+    bool step_prefill(ActiveJob& job, std::string& err);
+    bool step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
+    void finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg);
+
+    ModelRunner& runner_;
+    DSparkDrafter* drafter_ = nullptr;
+    VisionEncoder* vision_ = nullptr;
+    DynamicKvPool& pool_;
+    PrefixCache& pcache_;
+    const BpeTokenizer& tok_;
+    const InklingConfig& cfg_;
+    ServerConfig scfg_;
+    size_t max_context_tokens_ = 0;
+    size_t max_pool_blocks_ = 0;
+
+    std::atomic<bool> running_{false};
+    std::atomic<uint64_t> next_req_id_{1};
+    std::thread worker_;
+
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::shared_ptr<InferenceRequest>> pending_;
+
+    // Live metrics (protected by metrics_mu_)
+    mutable std::mutex metrics_mu_;
+    uint64_t total_requests_ = 0;
+    uint64_t completed_requests_ = 0;
+    uint64_t failed_requests_ = 0;
+    size_t active_requests_ = 0;
+    size_t active_context_tokens_ = 0;
+    uint64_t total_prompt_tokens_ = 0;
+    uint64_t total_reused_tokens_ = 0;
+    uint64_t total_generated_tokens_ = 0;
+    uint64_t total_images_encoded_ = 0;
+    double last_prefill_tps_ = 0.0;
+    double last_decode_tps_ = 0.0;
+    DSparkStats dspark_stats_{};
+};
+
+// Native C++20 OpenAI + Anthropic HTTP/1.1 Keep-Alive + SSE server with embedded Management Web UI.
+class HttpServer {
+public:
+    HttpServer(const ServerConfig& scfg,
+               ContinuousScheduler& scheduler,
+               const BpeTokenizer& tok,
+               RequestLogStore* log_store = nullptr);
+    ~HttpServer();
+
+    HttpServer(const HttpServer&) = delete;
+    HttpServer& operator=(const HttpServer&) = delete;
+
+    // Bind socket and start accepting requests.
+    bool start(std::string* err = nullptr);
+    void stop_accepting();
+    void stop();
+    bool is_running() const { return running_.load(); }
+    int port() const;
+
+    // Exposed static helpers for unit testing JSON escaping, UTF-8 streaming, and chunked HTTP without sockets.
+    static std::string json_escape(const std::string& s);
+    static std::string extract_valid_utf8_prefix(std::string& pending_buf);
+    static bool decode_chunked_body(const std::string& raw_chunks, std::string& out_body, size_t max_bytes = 64 * 1024 * 1024);
+
+private:
+    struct HttpRequest {
+        std::string method;
+        std::string path;
+        std::string query;
+        std::string version;
+        std::unordered_map<std::string, std::string> headers;  // lowercased header names
+        std::string body;
+        bool keep_alive = true;
+    };
+
+    void accept_loop();
+    void handle_client(intptr_t client_sock, bool is_loopback);
+    bool check_api_auth(const HttpRequest& req) const;
+    bool rebind_listener(const std::string& new_host, int new_port, intptr_t prebound_sock, std::string* err);
+
+    bool handle_chat_or_completion(intptr_t sock, const HttpRequest& req, bool is_chat);
+    bool handle_anthropic_messages(intptr_t sock, const HttpRequest& req, bool count_tokens_only);
+    void handle_health(intptr_t sock, bool keep_alive);
+    void handle_models(intptr_t sock, bool keep_alive);
+    void handle_metrics(intptr_t sock, bool keep_alive);
+    void handle_ui(intptr_t sock, bool keep_alive);
+    void handle_api_status(intptr_t sock, bool keep_alive);
+    void handle_api_get_config(intptr_t sock, bool keep_alive);
+    void handle_api_post_config(intptr_t sock, const HttpRequest& req);
+    void handle_api_logs(intptr_t sock, const HttpRequest& req);
+
+    mutable std::mutex cfg_mu_;
+    ServerConfig scfg_;
+    ContinuousScheduler& scheduler_;
+    const BpeTokenizer& tok_;
+    RequestLogStore* log_store_ = nullptr;
+
+    std::atomic<bool> running_{false};
+    std::atomic<bool> rebinding_{false};
+    std::mutex listen_mu_;
+    std::condition_variable listen_cv_;
+    bool accept_paused_ = false;
+    intptr_t listen_sock_ = -1;
+    std::thread accept_thread_;
+
+    mutable std::mutex clients_mu_;
+    std::condition_variable clients_cv_;
+    int active_clients_ = 0;
+};
+
+// Auto-size total dynamic context pool from usable CUDA VRAM (+ optional Tier-1 mapped Host RAM) when explicit_tokens == 0.
+struct AutoContextBudget {
+    size_t free_vram_before_pool_bytes = 0;
+    size_t total_vram_bytes = 0;
+    size_t reserved_headroom_bytes = 0;
+    size_t target_kv_vram_bytes = 0;
+    size_t host_kv_bytes = 0;
+    size_t dspark_kv_vram_bytes = 0;
+    int max_total_context_tokens = 0;
+};
+
+AutoContextBudget compute_auto_context_budget(
+    const InklingConfig& cfg,
+    bool enable_dspark,
+    int resident_local_slots,
+    int max_prefill_chunk,
+    int explicit_max_total_tokens,     // 0 => auto from usable VRAM (+ host_kv_mib)
+    size_t explicit_kv_mib,            // 0 => auto from usable VRAM
+    size_t wddm_headroom_mib = 512,
+    bool use_k4v4 = false,
+    size_t host_kv_mib = 0);
+
+}  // namespace ink4060
