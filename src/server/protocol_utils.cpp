@@ -748,6 +748,10 @@ bool load_app_settings_file(const std::string& path, AppSettings& out, std::stri
     if (const auto* kv = root.get("api_key"); kv && kv->type == JsonVal::J_STR) {
         out.api_key = kv->str;
     }
+    if (const auto* mv = root.get("max_active_requests"); mv && mv->type == JsonVal::J_NUM && std::isfinite(mv->num)) {
+        const int ma = static_cast<int>(mv->num);
+        if (ma >= 0 && ma <= 256) out.max_active_requests = ma;
+    }
     return true;
 }
 
@@ -764,7 +768,8 @@ bool save_app_settings_file(const std::string& path, const AppSettings& cfg, std
     oss << "{\n"
         << "  \"port\": " << cfg.port << ",\n"
         << "  \"allow_lan\": " << (cfg.allow_lan ? "true" : "false") << ",\n"
-        << "  \"api_key\": \"" << json_escape_str(cfg.api_key) << "\"\n"
+        << "  \"api_key\": \"" << json_escape_str(cfg.api_key) << "\",\n"
+        << "  \"max_active_requests\": " << cfg.max_active_requests << "\n"
         << "}\n";
     const std::string content = oss.str();
 

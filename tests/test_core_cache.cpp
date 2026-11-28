@@ -3,6 +3,7 @@
 #include "cache/ssd_cache.hpp"
 #include "core/config.hpp"
 #include "format/ik4060_loader.hpp"
+#include "server/protocol_utils.hpp"
 #include "test_config_fixture.hpp"
 
 #include <atomic>
@@ -1559,6 +1560,42 @@ static int test_ik4060_loader_security_hardening() {
     return 0;
 }
 
+static int test_app_settings_max_active_requests_roundtrip() {
+    const std::string p1 = "test_settings_cap.json";
+    AppSettings s1{};
+    s1.port = 18080;
+    s1.allow_lan = true;
+    s1.api_key = "";
+    s1.max_active_requests = 1;
+    std::string err;
+    CHECK(save_app_settings_file(p1, s1, &err));
+
+    AppSettings loaded{};
+    CHECK(load_app_settings_file(p1, loaded, &err));
+    CHECK(loaded.port == 18080);
+    CHECK(loaded.allow_lan == true);
+    CHECK(loaded.max_active_requests == 1);
+    std::remove(p1.c_str());
+
+    // Omitting max_active_requests defaults to 0 (dynamic pool)
+    const std::string p2 = "test_settings_legacy.json";
+    {
+        FILE* fp = std::fopen(p2.c_str(), "wb");
+        CHECK(fp != nullptr);
+        const char* body = "{\"port\": 18088, \"allow_lan\": false}\n";
+        std::fwrite(body, 1, std::strlen(body), fp);
+        std::fclose(fp);
+    }
+    AppSettings legacy{};
+    CHECK(load_app_settings_file(p2, legacy, &err));
+    CHECK(legacy.port == 18088);
+    CHECK(legacy.max_active_requests == 0);
+    std::remove(p2.c_str());
+
+    std::printf("[PASS] test_app_settings_max_active_requests_roundtrip (cap=1 and legacy default=0 OK)\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string cfg_path = (argc > 1) ? argv[1] : "";
     if (test_config_and_visit_plan(cfg_path) != 0) return 1;
@@ -1579,6 +1616,7 @@ int main(int argc, char** argv) {
     if (test_prefix_cache_multithreaded_stress(cfg) != 0) return 1;
     if (test_ik4060_loader_roundtrip(cfg_path) != 0) return 1;
     if (test_ik4060_loader_security_hardening() != 0) return 1;
+    if (test_app_settings_max_active_requests_roundtrip() != 0) return 1;
     if (test_ssd_pack_read_write_and_bitflip_detection(cfg) != 0) return 1;
     if (test_ssd_startup_budget_reduction(cfg) != 0) return 1;
     if (test_ssd_target_kv_protection_from_own_dspark(cfg) != 0) return 1;

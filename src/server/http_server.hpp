@@ -33,6 +33,7 @@ struct ServerConfig {
     bool default_use_dspark = true;
     int prefill_chunk_tokens = 1024;
     int max_total_context_tokens = 0;  // 0 => auto-derived from DynamicKvPool capacity (ZERO fixed --parallel cap!)
+    int max_active_requests = 0;       // 0 => dynamic unlimited concurrency; >0 caps concurrent active requests
 
     // Personal self-hosted settings & UI metadata
     bool allow_lan = false;
@@ -134,6 +135,8 @@ public:
 
     uint64_t enqueue(std::shared_ptr<InferenceRequest> req);
     ServerMetricsSnapshot metrics() const;
+    void set_max_active_requests(int n);
+    int max_active_requests() const { return max_active_requests_.load(); }
 
 private:
     struct ActiveJob {
@@ -187,6 +190,7 @@ private:
     size_t max_pool_blocks_ = 0;
 
     std::atomic<bool> running_{false};
+    std::atomic<int> max_active_requests_{0};
     std::atomic<uint64_t> next_req_id_{1};
     std::thread worker_;
 

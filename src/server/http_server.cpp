@@ -545,7 +545,8 @@ ContinuousScheduler::ContinuousScheduler(ModelRunner& runner,
                                          const ServerConfig& scfg,
                                          VisionEncoder* vision)
     : runner_(runner), drafter_(drafter), vision_(vision), pool_(pool), pcache_(pcache),
-      tok_(tok), cfg_(cfg), scfg_(scfg) {
+      tok_(tok), cfg_(cfg), scfg_(scfg),
+      max_active_requests_(std::max(0, scfg.max_active_requests)) {
     const size_t pool_cap = pool_.stats().max_tokens_capacity();
     max_context_tokens_ = (scfg_.max_total_context_tokens > 0)
                               ? std::min<size_t>(static_cast<size_t>(scfg_.max_total_context_tokens), pool_cap)
@@ -565,6 +566,11 @@ void ContinuousScheduler::stop() {
     if (!running_.exchange(false)) return;
     cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+}
+
+void ContinuousScheduler::set_max_active_requests(int n) {
+    max_active_requests_.store(std::max(0, n));
+    cv_.notify_all();
 }
 
 uint64_t ContinuousScheduler::enqueue(std::shared_ptr<InferenceRequest> req) {
@@ -638,6 +644,9 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
         return sum;
     };
 
+    const int max_act_cfg = max_active_requests_.load();
+    const size_t max_active = (max_act_cfg > 0) ? static_cast<size_t>(max_act_cfg) : SIZE_MAX;
+
     // 1. Resume preempted in-flight jobs (dropping any whose client disconnected)
     while (!paused.empty()) {
         if (paused.front()->req->cancelled.load()) {
@@ -646,6 +655,7 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
             finish_job(*drop, "error", "client_disconnected");
             continue;
         }
+        if (active.size() >= max_active) return;
         const auto& pj = paused.front();
         const size_t need_blks = reserved_blocks_for_job(*pj);
         const size_t cur_blks = active_reserved_blocks();
@@ -697,6 +707,7 @@ void ContinuousScheduler::try_admit_locked(std::vector<std::unique_ptr<ActiveJob
             }
             continue;
         }
+        if (active.size() >= max_active) break;
         const size_t prompt_len = req->prompt_ids.size();
         if (prompt_len == 0 || prompt_len + 16 > max_context_tokens_) {
             pending_.pop_front();
@@ -1700,6 +1711,7 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         oss << "\"" << json_escape(lan_ips[i]) << "\"";
     }
     oss << "],\"active_requests\":" << m.active_requests
+        << ",\"max_active_requests\":" << scheduler_.max_active_requests()
         << ",\"queued_requests\":" << m.queued_requests
         << ",\"completed_requests\":" << m.completed_requests
         << ",\"failed_requests\":" << m.failed_requests
@@ -1748,6 +1760,7 @@ void HttpServer::handle_api_get_config(intptr_t sock, bool keep_alive) {
         << ",\"allow_lan\":" << (sc.allow_lan ? "true" : "false")
         << ",\"host\":\"" << json_escape(sc.host) << "\""
         << ",\"api_key\":\"" << json_escape(sc.api_key) << "\""
+        << ",\"max_active_requests\":" << sc.max_active_requests
         << ",\"config_path\":\"" << json_escape(sc.config_path) << "\""
         << ",\"lan_ips\":[";
     for (size_t i = 0; i < lan_ips.size(); ++i) {
@@ -1778,6 +1791,7 @@ void HttpServer::handle_api_post_config(intptr_t sock, const HttpRequest& req) {
     next.port = old_sc.port;
     next.allow_lan = old_sc.allow_lan;
     next.api_key = old_sc.api_key;
+    next.max_active_requests = old_sc.max_active_requests;
 
     if (const auto* pv = root.get("port"); pv && pv->type == JsonVal::J_NUM && std::isfinite(pv->num)) {
         next.port = static_cast<int>(pv->num);
@@ -1792,6 +1806,15 @@ void HttpServer::handle_api_post_config(intptr_t sock, const HttpRequest& req) {
     }
     if (const auto* kv = root.get("api_key"); kv && kv->type == JsonVal::J_STR) {
         next.api_key = trim_ascii(kv->str);
+    }
+    if (const auto* mv = root.get("max_active_requests"); mv && mv->type == JsonVal::J_NUM && std::isfinite(mv->num)) {
+        const int ma = static_cast<int>(mv->num);
+        if (ma < 0 || ma > 256) {
+            send_http_json(s, 400, "Bad Request",
+                           "{\"error\":{\"message\":\"max_active_requests must be between 0 and 256\"}}", false);
+            return;
+        }
+        next.max_active_requests = ma;
     }
 
     const std::string next_host = next.allow_lan ? "0.0.0.0" : "127.0.0.1";
@@ -1820,16 +1843,18 @@ void HttpServer::handle_api_post_config(intptr_t sock, const HttpRequest& req) {
         }
     }
 
-    // Hot-apply api_key immediately (and host/port if no rebind needed)
+    // Hot-apply api_key + max_active_requests immediately (and host/port if no rebind needed)
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         scfg_.api_key = next.api_key;
+        scfg_.max_active_requests = next.max_active_requests;
         if (!need_rebind) {
             scfg_.port = next.port;
             scfg_.allow_lan = next.allow_lan;
             scfg_.host = next_host;
         }
     }
+    scheduler_.set_max_active_requests(next.max_active_requests);
     if (log_store_) log_store_->set_redacted_api_key(next.api_key);
 
     auto lan_ips = detect_lan_ipv4_addrs();
@@ -1838,6 +1863,7 @@ void HttpServer::handle_api_post_config(intptr_t sock, const HttpRequest& req) {
         << ",\"allow_lan\":" << (next.allow_lan ? "true" : "false")
         << ",\"host\":\"" << json_escape(next_host) << "\""
         << ",\"api_key_set\":" << (!next.api_key.empty() ? "true" : "false")
+        << ",\"max_active_requests\":" << next.max_active_requests
         << ",\"rebound\":" << (need_rebind ? "true" : "false")
         << ",\"lan_ips\":[";
     for (size_t i = 0; i < lan_ips.size(); ++i) {
@@ -1937,6 +1963,7 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_requests_completed " << m.completed_requests << "\n"
         << "ink4060_requests_failed " << m.failed_requests << "\n"
         << "ink4060_active_requests " << m.active_requests << "\n"
+        << "ink4060_max_active_requests " << scheduler_.max_active_requests() << "\n"
         << "ink4060_queued_requests " << m.queued_requests << "\n"
         << "ink4060_context_pool_active_tokens " << m.active_context_tokens << "\n"
         << "ink4060_context_pool_max_tokens " << m.max_context_tokens << "\n"

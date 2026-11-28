@@ -165,9 +165,12 @@ int main(int argc, char** argv) {
     bool has_cli_host = false;
     bool has_cli_port = false;
     bool has_cli_api_key = false;
+    bool has_cli_max_active = false;
+    bool has_cli_resident_slots = false;
     std::string cli_host;
     int cli_port = 18088;
     std::string cli_api_key;
+    int cli_max_active = 0;
 
     int explicit_max_ctx = 0;        // 0 => AUTO-VRAM (golden default!)
     size_t explicit_kv_mib = 0;      // 0 => AUTO-VRAM
@@ -221,7 +224,8 @@ int main(int argc, char** argv) {
         else if (a == "--log-dir") logs_dir = next_val();
         else if (a == "--log-max-mb") log_max_mb = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
         else if (a == "--vram-headroom-mib") headroom_mib = static_cast<size_t>(std::strtoull(next_val().c_str(), nullptr, 10));
-        else if (a == "--resident-slots") resident_slots = std::max(1, std::atoi(next_val().c_str()));
+        else if (a == "--resident-slots") { resident_slots = std::max(1, std::atoi(next_val().c_str())); has_cli_resident_slots = true; }
+        else if (a == "--max-active" || a == "--max-concurrency") { cli_max_active = std::clamp(std::atoi(next_val().c_str()), 0, 256); has_cli_max_active = true; }
         else if (a == "--chunk") scfg.prefill_chunk_tokens = std::max(16, std::atoi(next_val().c_str()));
         else if (a == "--no-dspark") enable_dspark = false;
         else if (a == "--no-graph") use_graph = false;
@@ -230,7 +234,7 @@ int main(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "ink4060 - Personal Local LLM Server (RTX 4060 Ti 16G / RTX 5060 Ti 16G)\n"
-                "Usage: %s [--model <model.ik4060>] [--tokenizer <tokenizer.json>] [--port 18088] [--no-open]\n"
+                "Usage: %s [--model <model.ik4060>] [--tokenizer <tokenizer.json>] [--port 18088] [--max-active 0] [--no-open]\n"
                 "Zero-config defaults: k4v4 AUTO-VRAM (~155K), 25%% RAM cache, 200 GiB SSD cache (<app_dir>\\kv_cache),\n"
                 "                      chunk=1024, DSpark ON, Vision ON (0 MiB permanent VRAM), Web UI at http://127.0.0.1:<port>/\n",
                 argv[0]);
@@ -249,6 +253,7 @@ int main(int argc, char** argv) {
         scfg.allow_lan = app_cfg.allow_lan;
         scfg.host = app_cfg.allow_lan ? "0.0.0.0" : "127.0.0.1";
         scfg.api_key = app_cfg.api_key;
+        scfg.max_active_requests = app_cfg.max_active_requests;
     }
     if (has_cli_port && cli_port >= 1024 && cli_port <= 65535) scfg.port = cli_port;
     if (has_cli_host && !cli_host.empty()) {
@@ -256,6 +261,10 @@ int main(int argc, char** argv) {
         scfg.allow_lan = (cli_host == "0.0.0.0");
     }
     if (has_cli_api_key) scfg.api_key = cli_api_key;
+    if (has_cli_max_active) scfg.max_active_requests = cli_max_active;
+    if (!has_cli_resident_slots && scfg.max_active_requests > 0 && scfg.max_active_requests < resident_slots) {
+        resident_slots = scfg.max_active_requests;
+    }
     scfg.config_path = config_path;
     scfg.kv_quant_label = use_k4v4 ? "k4v4" : "k8v4";
 
@@ -367,11 +376,13 @@ int main(int argc, char** argv) {
                 budget.free_vram_before_pool_bytes / (1024.0 * 1024.0),
                 budget.total_vram_bytes / (1024.0 * 1024.0),
                 budget.reserved_headroom_bytes / (1024.0 * 1024.0));
-    std::printf("[AUTO-CTX] Total Dynamic Context Pool = %d tokens (VRAM KV=%.1f MiB, HostMapped KV=%.1f MiB, DSpark KV=%.1f MiB, ZERO fixed --parallel cap!)\n",
+    std::printf("[AUTO-CTX] Total Dynamic Context Pool = %d tokens (VRAM KV=%.1f MiB, HostMapped KV=%.1f MiB, DSpark KV=%.1f MiB, ResidentSlots=%d, MaxActive=%d)\n",
                 budget.max_total_context_tokens,
                 budget.target_kv_vram_bytes / (1024.0 * 1024.0),
                 budget.host_kv_bytes / (1024.0 * 1024.0),
-                budget.dspark_kv_vram_bytes / (1024.0 * 1024.0));
+                budget.dspark_kv_vram_bytes / (1024.0 * 1024.0),
+                resident_slots,
+                scfg.max_active_requests);
 
     const AutoRamCacheBudget ram_budget = compute_auto_ram_cache_budget(has_explicit_ram_cache, ram_cache_mib, 0.25);
     std::printf("[AUTO-RAM] Mode=%s | System RAM=%.2f GiB (Avail=%.2f GiB) | Prompt Cache RAM Budget=%.1f MiB (%.2f GiB)%s\n",
