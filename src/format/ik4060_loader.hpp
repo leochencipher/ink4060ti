@@ -84,6 +84,9 @@ public:
     const LoadedTensor* find(const std::string& name) const;
     size_t num_tensors() const { return tensors_.size(); }
 
+    // Reclaim temporary drafter tensors (hidden_out.weight, rnn_proj.weight) after DSparkDrafter::init_derived_weights!
+    size_t release_drafter_init_only();
+
     // Vision tower metadata & lazy on-demand host slab loader (0 permanent VRAM / 0 pinned RAM until image arrives!)
     bool has_vision() const { return !vision_entries_.empty(); }
     size_t vision_tensor_count() const { return vision_entries_.size(); }
@@ -103,6 +106,8 @@ private:
     uint8_t* gpu_normal_slab_ = nullptr;
     uint8_t* gpu_l2_slab_ = nullptr;
     uint8_t* gpu_drafter_slab_ = nullptr;
+    uint8_t* gpu_drafter_init_slab_ = nullptr;
+    size_t gpu_drafter_init_bytes_ = 0;
     uint8_t* host_pinned_slab_ = nullptr;
     uint8_t* host_mapped_slab_ = nullptr;
     uint8_t* host_mapped_dev_slab_ = nullptr;

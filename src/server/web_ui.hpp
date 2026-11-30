@@ -81,11 +81,13 @@ pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size
 
 <div class="grid">
   <div class="card">
-    <h2>GPU VRAM <span id="vramPct" class="sub">0%</span></h2>
+    <h2>GPU VRAM &amp; Telemetry <span id="vramPct" class="sub">0%</span></h2>
     <div id="vramVal" class="big">-</div>
     <div class="bar"><div id="vramBar" style="width:0%"></div></div>
-    <div class="kv"><span>KV Pool Mode</span><b id="kvMode">-</b></div>
-    <div class="kv"><span>Vision Tower</span><b id="visionStat">-</b></div>
+    <div class="kv"><span>GPU Load / Temp</span><b id="gpuLoadTemp">-</b></div>
+    <div class="bar green"><div id="gpuUtilBar" style="width:0%"></div></div>
+    <div class="kv"><span>Power / Clocks</span><b id="gpuPwrClk">-</b></div>
+    <div class="kv"><span>KV Pool / Vision</span><b id="kvMode">-</b></div>
   </div>
   <div class="card">
     <h2>Dynamic Context Pool <span id="ctxPct" class="sub">0%</span></h2>
@@ -95,9 +97,10 @@ pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size
     <div class="kv"><span>Completed / Failed</span><b id="compFail">-</b></div>
   </div>
   <div class="card">
-    <h2>Inference &amp; DSpark</h2>
+    <h2>Inference &amp; DSpark <span id="batchWays" class="sub">1~4 Way Adaptive</span></h2>
     <div id="spdVal" class="big">-</div>
-    <div class="kv"><span>Last Prefill / Decode</span><b id="lastSpd">-</b></div>
+    <div class="kv"><span>Total / Per-Stream Decode</span><b id="totStreamSpd">-</b></div>
+    <div class="kv"><span>Last Prefill Speed</span><b id="lastSpd">-</b></div>
     <div class="kv"><span>DSpark Accept Rate</span><b id="dsparkAcc">-</b></div>
     <div class="kv"><span>Avg Tokens / Round</span><b id="dsparkTok">-</b></div>
     <div class="kv"><span>Prefix Reused Total</span><b id="reuseTot">-</b></div>
@@ -120,6 +123,10 @@ pre{white-space:pre-wrap;word-break:break-word;font-family:var(--mono);font-size
       <div>
         <label for="cfgPort">Port</label>
         <input id="cfgPort" type="number" min="1024" max="65535" value="18088">
+      </div>
+      <div>
+        <label for="cfgMaxActive">Max Concurrency (1-4 Way)</label>
+        <input id="cfgMaxActive" type="number" min="1" max="16" value="4">
       </div>
       <div>
         <label for="cfgKey">API Key (empty = no auth)</label>
@@ -203,6 +210,7 @@ async function loadConfig(){
     if(!r.ok) return;
     const c = await r.json();
     document.getElementById('cfgPort').value = c.port;
+    if(c.max_active_requests !== undefined) document.getElementById('cfgMaxActive').value = c.max_active_requests;
     document.getElementById('cfgLan').checked = !!c.allow_lan;
     document.getElementById('cfgKey').value = c.api_key || '';
     updateUrls(c.port, c.allow_lan, c.lan_ips);
@@ -215,6 +223,7 @@ async function saveConfig(){
   msg.className='msg-status';
   msg.textContent='Applying...';
   const port = parseInt(document.getElementById('cfgPort').value, 10);
+  const max_active_requests = parseInt(document.getElementById('cfgMaxActive').value || '4', 10);
   const allow_lan = document.getElementById('cfgLan').checked;
   const api_key = document.getElementById('cfgKey').value.trim();
   const oldPort = parseInt(location.port || '80', 10);
@@ -222,7 +231,7 @@ async function saveConfig(){
     const r = await fetch('/api/config', {
       method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({port, allow_lan, api_key})
+      body: JSON.stringify({port, max_active_requests, allow_lan, api_key})
     });
     const d = await r.json();
     if(!r.ok){
@@ -259,8 +268,21 @@ async function refreshStatus(){
     document.getElementById('vramPct').textContent = vp.toFixed(1)+'%';
     document.getElementById('vramVal').textContent = s.vram_used_mib.toFixed(0)+' / '+s.vram_total_mib.toFixed(0)+' MiB';
     document.getElementById('vramBar').style.width = vp.toFixed(1)+'%';
-    document.getElementById('kvMode').textContent = s.kv_quant + ' (0-cap dynamic)';
-    document.getElementById('visionStat').textContent = s.vision_available ? ('ON (0 MiB perm, '+s.total_images_encoded+' enc)') : 'OFF';
+    const gu = s.gpu_util_pct || 0;
+    const gt = s.gpu_temp_c || 0;
+    const ltEl = document.getElementById('gpuLoadTemp');
+    ltEl.textContent = gu + '%  |  ' + gt + ' °C';
+    ltEl.style.color = gt >= 78 ? 'var(--red)' : (gt >= 68 ? 'var(--amber)' : 'var(--green)');
+    const uBar = document.getElementById('gpuUtilBar');
+    uBar.style.width = Math.min(100, gu) + '%';
+    uBar.parentElement.className = gt >= 75 ? 'bar amber' : 'bar green';
+    const pw = (s.gpu_power_w || 0).toFixed(1);
+    const pl = (s.gpu_power_limit_w || 175).toFixed(0);
+    const cSm = s.gpu_clock_sm_mhz || 0;
+    const cMem = s.gpu_clock_mem_mhz || 0;
+    document.getElementById('gpuPwrClk').textContent = pw + '/' + pl + 'W | ' + cSm + '/' + cMem + ' MHz';
+    const visTxt = s.vision_available ? ('Vis ON ('+s.total_images_encoded+')') : 'Vis OFF';
+    document.getElementById('kvMode').textContent = s.kv_quant + ' | ' + visTxt;
 
     const cp = s.max_context_tokens > 0 ? Math.min(100, s.active_context_tokens*100/s.max_context_tokens) : 0;
     document.getElementById('ctxPct').textContent = cp.toFixed(1)+'%';
@@ -269,8 +291,14 @@ async function refreshStatus(){
     document.getElementById('actQ').textContent = s.active_requests+' / '+s.queued_requests;
     document.getElementById('compFail').textContent = s.completed_requests+' / '+s.failed_requests;
 
-    document.getElementById('spdVal').textContent = s.last_decode_tps > 0 ? (s.last_decode_tps.toFixed(1)+' tok/s') : (s.dspark_enabled ? 'DSpark ON' : 'Idle');
-    document.getElementById('lastSpd').textContent = s.last_prefill_tps.toFixed(0)+' / '+s.last_decode_tps.toFixed(1)+' tok/s';
+    const totDec = (s.last_total_decode_tps !== undefined) ? s.last_total_decode_tps : (s.last_decode_tps || 0);
+    const stDec = (s.last_stream_decode_tps !== undefined && s.last_stream_decode_tps > 0) ? s.last_stream_decode_tps : totDec;
+    const ways = s.last_decode_ways || 1;
+    const maxAct = s.max_active_requests || 4;
+    document.getElementById('batchWays').textContent = ways > 1 ? (ways+'-Way Fused (Max '+maxAct+')') : ('1~'+maxAct+' Way Adaptive');
+    document.getElementById('spdVal').textContent = totDec > 0 ? (totDec.toFixed(1)+' tok/s' + (ways > 1 ? (' ('+ways+'-Way)') : '')) : (s.dspark_enabled ? 'DSpark ON' : 'Idle');
+    document.getElementById('totStreamSpd').textContent = totDec > 0 ? (totDec.toFixed(1)+' / '+stDec.toFixed(1)+' tok/s ('+ways+'x)') : '-';
+    document.getElementById('lastSpd').textContent = s.last_prefill_tps.toFixed(0)+' tok/s';
     document.getElementById('dsparkAcc').textContent = s.dspark_enabled ? ((s.dspark_accept_rate*100).toFixed(1)+'% ('+s.dspark_accepted+'/'+s.dspark_drafted+')') : 'OFF';
     document.getElementById('dsparkTok').textContent = s.dspark_avg_tok_per_round.toFixed(2);
     document.getElementById('reuseTot').textContent = s.total_reused_tokens+' / '+s.total_prompt_tokens+' tok';

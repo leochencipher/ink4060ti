@@ -118,12 +118,15 @@ void Ik4060ModelWeights::unload() {
         backend_->free_vram(gpu_normal_slab_);
         backend_->free_vram(gpu_l2_slab_);
         backend_->free_vram(gpu_drafter_slab_);
+        backend_->free_vram(gpu_drafter_init_slab_);
         backend_->free_pinned_ram(host_pinned_slab_);
         backend_->free_mapped_ram(host_mapped_slab_);
     }
     gpu_normal_slab_ = nullptr;
     gpu_l2_slab_ = nullptr;
     gpu_drafter_slab_ = nullptr;
+    gpu_drafter_init_slab_ = nullptr;
+    gpu_drafter_init_bytes_ = 0;
     host_pinned_slab_ = nullptr;
     host_mapped_slab_ = nullptr;
     host_mapped_dev_slab_ = nullptr;
@@ -373,14 +376,14 @@ bool Ik4060ModelWeights::load(const std::string& path,
 
     // 1. Compute exact aligned slab sizes, with optional automatic outer-layer overflow to GPU-mapped pinned RAM
     struct Placement {
-        enum Slab { GPU_NORMAL, GPU_L2, GPU_DRAFTER, HOST_PINNED, HOST_MAPPED } slab;
+        enum Slab { GPU_NORMAL, GPU_L2, GPU_DRAFTER, GPU_DRAFTER_INIT, HOST_PINNED, HOST_MAPPED } slab;
         size_t offset = 0;
         const Ik4060TensorEntry* entry = nullptr;
     };
     std::vector<Placement> plan;
     plan.reserve(entries.size());
 
-    size_t sz_normal = 0, sz_l2 = 0, sz_drafter = 0, sz_host = 0, sz_mapped = 0;
+    size_t sz_normal = 0, sz_l2 = 0, sz_drafter = 0, sz_drafter_init = 0, sz_host = 0, sz_mapped = 0;
     size_t sz_vision_file = 0;
     for (const auto& e : entries) {
         if (e.flags & TENSOR_FLAG_VISION) {
@@ -395,11 +398,25 @@ bool Ik4060ModelWeights::load(const std::string& path,
         if (e.flags & TENSOR_FLAG_HOST_PINNED) {
             p.slab = Placement::HOST_PINNED;
         } else if (e.flags & TENSOR_FLAG_DRAFTER) {
-            p.slab = Placement::GPU_DRAFTER;
+            const std::string nm(e.name);
+            const bool is_init_only = (nm == "mtp.markov_head.hidden_out.weight" ||
+                                       nm == "mtp.markov_head.hidden_out.bias" ||
+                                       nm == "mtp.markov_head.rnn_proj.weight" ||
+                                       nm == "mtp.fuse_weight");
+            p.slab = is_init_only ? Placement::GPU_DRAFTER_INIT : Placement::GPU_DRAFTER;
         } else if (e.flags & TENSOR_FLAG_L2_PERSIST) {
             p.slab = Placement::GPU_L2;
         } else {
-            p.slab = Placement::GPU_NORMAL;
+            const std::string nm(e.name);
+            const bool is_outer_hot_bf16 =
+                (e.qtype == QuantType::BF16 || e.qtype == QuantType::FP32) &&
+                (nm.find(".mlp.gate.") != std::string::npos ||
+                 nm.find("_norm.") != std::string::npos ||
+                 nm.find("_sconv.") != std::string::npos ||
+                 nm.find(".rel_logits_proj.") != std::string::npos ||
+                 nm.find(".attn_sink_proj.") != std::string::npos ||
+                 nm.find("_l2_clip.") != std::string::npos);
+            p.slab = is_outer_hot_bf16 ? Placement::GPU_L2 : Placement::GPU_NORMAL;
         }
         plan.push_back(p);
     }
@@ -408,7 +425,8 @@ bool Ik4060ModelWeights::load(const std::string& path,
     auto total_gpu_planned = [&]() -> size_t {
         size_t s = 0;
         for (const auto& p : plan) {
-            if (p.slab == Placement::GPU_NORMAL || p.slab == Placement::GPU_L2 || p.slab == Placement::GPU_DRAFTER) {
+            if (p.slab == Placement::GPU_NORMAL || p.slab == Placement::GPU_L2 ||
+                p.slab == Placement::GPU_DRAFTER || p.slab == Placement::GPU_DRAFTER_INIT) {
                 s += static_cast<size_t>(align_up(p.entry->data_bytes));
             }
         }
@@ -461,6 +479,7 @@ bool Ik4060ModelWeights::load(const std::string& path,
             case Placement::GPU_NORMAL: p.offset = sz_normal; sz_normal += aligned_b; break;
             case Placement::GPU_L2: p.offset = sz_l2; sz_l2 += aligned_b; break;
             case Placement::GPU_DRAFTER: p.offset = sz_drafter; sz_drafter += aligned_b; break;
+            case Placement::GPU_DRAFTER_INIT: p.offset = sz_drafter_init; sz_drafter_init += aligned_b; break;
             case Placement::HOST_PINNED: p.offset = sz_host; sz_host += aligned_b; break;
             case Placement::HOST_MAPPED: p.offset = sz_mapped; sz_mapped += aligned_b; break;
         }
@@ -470,6 +489,10 @@ bool Ik4060ModelWeights::load(const std::string& path,
     if (sz_normal > 0) gpu_normal_slab_ = static_cast<uint8_t*>(backend_->alloc_vram(sz_normal));
     if (sz_l2 > 0) gpu_l2_slab_ = static_cast<uint8_t*>(backend_->alloc_vram(sz_l2));
     if (sz_drafter > 0) gpu_drafter_slab_ = static_cast<uint8_t*>(backend_->alloc_vram(sz_drafter));
+    if (sz_drafter_init > 0) {
+        gpu_drafter_init_slab_ = static_cast<uint8_t*>(backend_->alloc_vram(sz_drafter_init));
+        gpu_drafter_init_bytes_ = sz_drafter_init;
+    }
     if (sz_host > 0) host_pinned_slab_ = static_cast<uint8_t*>(backend_->alloc_pinned_ram(sz_host));
     if (sz_mapped > 0) {
         host_mapped_slab_ = static_cast<uint8_t*>(backend_->alloc_mapped_ram(sz_mapped));
@@ -477,8 +500,8 @@ bool Ik4060ModelWeights::load(const std::string& path,
     }
 
     if ((sz_normal > 0 && !gpu_normal_slab_) || (sz_l2 > 0 && !gpu_l2_slab_) ||
-        (sz_drafter > 0 && !gpu_drafter_slab_) || (sz_host > 0 && !host_pinned_slab_) ||
-        (sz_mapped > 0 && !host_mapped_slab_)) {
+        (sz_drafter > 0 && !gpu_drafter_slab_) || (sz_drafter_init > 0 && !gpu_drafter_init_slab_) ||
+        (sz_host > 0 && !host_pinned_slab_) || (sz_mapped > 0 && !host_mapped_slab_)) {
         unload();
         if (err) *err = "Out of VRAM or pinned RAM allocating model slabs";
         return false;
@@ -509,6 +532,7 @@ bool Ik4060ModelWeights::load(const std::string& path,
             case Placement::GPU_NORMAL: dst = tensor_ptr = gpu_normal_slab_ + p.offset; break;
             case Placement::GPU_L2: dst = tensor_ptr = gpu_l2_slab_ + p.offset; break;
             case Placement::GPU_DRAFTER: dst = tensor_ptr = gpu_drafter_slab_ + p.offset; break;
+            case Placement::GPU_DRAFTER_INIT: dst = tensor_ptr = gpu_drafter_init_slab_ + p.offset; break;
             case Placement::HOST_PINNED: dst = tensor_ptr = host_pinned_slab_ + p.offset; is_host = true; break;
             case Placement::HOST_MAPPED:
                 dst = host_mapped_slab_ + p.offset;
@@ -562,13 +586,23 @@ bool Ik4060ModelWeights::load(const std::string& path,
 
     report_.gpu_normal_bytes = sz_normal;
     report_.gpu_l2_persist_bytes = sz_l2;
-    report_.gpu_drafter_bytes = sz_drafter;
+    report_.gpu_drafter_bytes = sz_drafter + sz_drafter_init;
     report_.host_pinned_bytes = sz_host;
     report_.host_mapped_weights_bytes = mapped_weight_bytes;
     report_.host_mapped_weight_tensors = mapped_weight_tensors;
     report_.vision_file_bytes = sz_vision_file;
     report_.vision_tensor_count = vision_entries_.size();
     return true;
+}
+
+size_t Ik4060ModelWeights::release_drafter_init_only() {
+    if (!gpu_drafter_init_slab_ || !backend_) return 0;
+    const size_t freed = gpu_drafter_init_bytes_;
+    backend_->free_vram(gpu_drafter_init_slab_);
+    gpu_drafter_init_slab_ = nullptr;
+    gpu_drafter_init_bytes_ = 0;
+    if (report_.gpu_drafter_bytes >= freed) report_.gpu_drafter_bytes -= freed;
+    return freed;
 }
 
 bool Ik4060ModelWeights::load_vision_host_slab(std::vector<uint8_t>& out_slab,

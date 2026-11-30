@@ -1065,7 +1065,7 @@ int main(int argc, char** argv) {
     size_t ssd_cache_mib_override = 0;
     bool has_ssd_cache_mib_override = false;
     size_t headroom_mib = 512;
-    int slots = 2;
+    int slots = 4;
     int chunk = 1024;
     bool use_k4v4 = false;
     bool use_graph = true;
@@ -1300,18 +1300,16 @@ int main(int argc, char** argv) {
 
     if (test_dspark && drafter) {
         std::printf("\n=== PHASE 5 DSPARK BLOCK-8 EXACT PARITY & SPEED GATE (REAL 26.4B MODEL) ===\n");
-        // 0. Profile verify(8) per-component breakdown + verify(8) vs 8x decode(1) logit parity
+        // 0. Profile verify(4, 8, 12, 16) per-component breakdown + verify(8) vs 8x decode(1) logit parity
         {
-            auto p_ids = make_synthetic_context(tok, 72);
-            SequenceKvState s_prof{};
-            s_prof.virtual_slot_id = pool.acquire_virtual_slot();
-            runner.prefill(s_prof, p_ids.data(), 64, false, nullptr, nullptr, &err);
-            runner.profile_forward(s_prof, p_ids.data() + 64, 4, &err);
-            s_prof.release_all(pool);
-            s_prof.virtual_slot_id = pool.acquire_virtual_slot();
-            runner.prefill(s_prof, p_ids.data(), 64, false, nullptr, nullptr, &err);
-            runner.profile_forward(s_prof, p_ids.data() + 64, 8, &err);
-            s_prof.release_all(pool);
+            auto p_ids = make_synthetic_context(tok, 88);
+            for (int prof_rows : {4, 8, 12, 16}) {
+                SequenceKvState s_prof{};
+                s_prof.virtual_slot_id = pool.acquire_virtual_slot();
+                runner.prefill(s_prof, p_ids.data(), 64, false, nullptr, nullptr, &err);
+                runner.profile_forward(s_prof, p_ids.data() + 64, prof_rows, &err);
+                s_prof.release_all(pool);
+            }
 
             SequenceKvState s_v8{}, s_d1{};
             s_v8.virtual_slot_id = pool.acquire_virtual_slot();
@@ -1523,6 +1521,136 @@ int main(int argc, char** argv) {
                 }
                 std::fflush(stdout);
             }
+        }
+
+        // 3. Adaptive 2-Way / 3-Way / 4-Way Fused Joint Speculative Batching (N x 4 <= 16 rows!)
+        {
+            std::printf("\n=== ADAPTIVE 2-WAY / 3-WAY / 4-WAY JOINT SPECULATIVE BATCHING (N x 4 <= 16 ROWS) ===\n");
+            const char* multi_prompts[4] = {
+                cases[0].prompt,
+                "Write a concise Python function implementing iterative binary search and recursive binary search with type hints. Output code and brief explanation.",
+                "Write a concise Python class implementing an LRU cache using collections.OrderedDict with get and put methods and type hints. Output code and brief explanation.",
+                "Write a concise Python function implementing merge sort and quick sort on a list of integers with type hints. Output code and brief explanation."
+            };
+            const char* mixed_prompts[4] = {
+                cases[0].prompt,
+                cases[1].prompt,
+                multi_prompts[2],
+                multi_prompts[3]
+            };
+
+            auto run_multi_bench = [&](int n_ways, const char* label, const char* const* p_list, const std::string& eff) -> bool {
+                std::vector<int32_t> pids[4];
+                SequenceKvState seqs[4]{};
+                DSparkSeqState dseqs[4]{};
+                int32_t anchors[4] = {-1, -1, -1, -1};
+                std::vector<int32_t> gens[4];
+                DSparkStats sts[4]{};
+
+                for (int s = 0; s < n_ways; ++s) {
+                    std::vector<ChatMessage> ms = {{"user", p_list[s], "", ""}};
+                    std::string pstr;
+                    if (!BpeTokenizer::render_chat_template(ms, eff, pstr, &err)) return false;
+                    pids[s] = tok.encode(pstr, true);
+                    seqs[s].virtual_slot_id = pool.acquire_virtual_slot();
+                    drafter->reset_seq(dseqs[s], 0);
+                    auto tap_s = [&, s](const __nv_bfloat16* d_taps, int pos0, int cnt, std::string* cerr) -> bool {
+                        return drafter->ingest_context_taps(dseqs[s], d_taps, pos0, cnt,
+                                                            pos0 + cnt == static_cast<int>(pids[s].size()), cerr);
+                    };
+                    if (!runner.prefill_with_taps(seqs[s], pids[s].data(), static_cast<int>(pids[s].size()),
+                                                  true, tap_s, &anchors[s], nullptr, &err)) {
+                        std::fprintf(stderr, "multi-stream prefill failed (s=%d): %s\n", s, err.c_str());
+                        return false;
+                    }
+                    gens[s].push_back(anchors[s]);
+                }
+
+                int full_rounds = 0;
+                int full_emitted_toks = 0;
+                double full_ms = 0.0;
+                auto t_all0 = std::chrono::steady_clock::now();
+
+                while (true) {
+                    std::vector<int> act_idx;
+                    for (int s = 0; s < n_ways; ++s) {
+                        if (static_cast<int>(gens[s].size()) < 256 && anchors[s] != cfg.eos_token_id) {
+                            act_idx.push_back(s);
+                        }
+                    }
+                    if (act_idx.empty()) break;
+
+                    if (act_idx.size() >= 2) {
+                        const int cur_w = static_cast<int>(act_idx.size());
+                        std::vector<int32_t> ems[4];
+                        DSparkDrafter::SpeculativeStreamItem items[4]{};
+                        for (int k = 0; k < cur_w; ++k) {
+                            const int s = act_idx[static_cast<size_t>(k)];
+                            items[k].seq = &seqs[s];
+                            items[k].dseq = &dseqs[s];
+                            items[k].anchor = anchors[s];
+                            items[k].sp = greedy;
+                            items[k].out_emitted = &ems[k];
+                            items[k].stats = &sts[s];
+                        }
+                        auto tp0 = std::chrono::steady_clock::now();
+                        if (!drafter->speculative_step_multi(runner, items, cur_w, &err)) {
+                            std::fprintf(stderr, "speculative_step_multi(%d) failed: %s\n", cur_w, err.c_str());
+                            return false;
+                        }
+                        const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+                        if (cur_w == n_ways) {
+                            full_ms += step_ms;
+                            ++full_rounds;
+                        }
+                        for (int k = 0; k < cur_w; ++k) {
+                            const int s = act_idx[static_cast<size_t>(k)];
+                            for (int32_t t : ems[k]) {
+                                anchors[s] = t;
+                                gens[s].push_back(t);
+                                if (cur_w == n_ways) ++full_emitted_toks;
+                                if (t == cfg.eos_token_id || static_cast<int>(gens[s].size()) >= 256) break;
+                            }
+                        }
+                    } else {
+                        const int s = act_idx[0];
+                        std::vector<int32_t> em;
+                        if (!drafter->speculative_step(runner, seqs[s], dseqs[s], anchors[s], greedy, em, &sts[s], &err)) {
+                            return false;
+                        }
+                        for (int32_t t : em) {
+                            anchors[s] = t;
+                            gens[s].push_back(t);
+                            if (t == cfg.eos_token_id || static_cast<int>(gens[s].size()) >= 256) break;
+                        }
+                    }
+                }
+
+                const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_all0).count();
+                int tot_dec_toks = 0;
+                for (int s = 0; s < n_ways; ++s) tot_dec_toks += static_cast<int>(gens[s].size() - 1);
+                const double tot_tps = (tot_ms > 0.0) ? (tot_dec_toks * 1000.0 / tot_ms) : 0.0;
+                const double fused_tps = (full_ms > 0.0) ? (full_emitted_toks * 1000.0 / full_ms) : 0.0;
+                std::printf("  [%s (%d-Way, %d rows) | eff=%s] Fused %d-Way: %6.2f tok/s (%5.2f/stream, %d tok, %d rnds, %.2f ms/rnd, %.2f tok/rnd) | E2E Total: %6.2f tok/s\n",
+                            label, n_ways, n_ways * 4, eff.c_str(), n_ways,
+                            fused_tps, fused_tps / n_ways, full_emitted_toks, full_rounds,
+                            full_rounds > 0 ? full_ms / full_rounds : 0.0,
+                            full_rounds > 0 ? static_cast<double>(full_emitted_toks) / full_rounds : 0.0,
+                            tot_tps);
+                std::fflush(stdout);
+                for (int s = 0; s < n_ways; ++s) {
+                    drafter->release_seq(dseqs[s]);
+                    seqs[s].release_all(pool);
+                }
+                return true;
+            };
+
+            if (!run_multi_bench(2, "2-Way code+math", mixed_prompts, effort)) return 1;
+            if (!run_multi_bench(2, "2-Way code x2  ", multi_prompts, effort)) return 1;
+            if (!run_multi_bench(3, "3-Way mixed x3 ", mixed_prompts, effort)) return 1;
+            if (!run_multi_bench(3, "3-Way code x3  ", multi_prompts, effort)) return 1;
+            if (!run_multi_bench(4, "4-Way mixed x4 ", mixed_prompts, effort)) return 1;
+            if (!run_multi_bench(4, "4-Way code x4  ", multi_prompts, effort)) return 1;
         }
         return 0;
     }

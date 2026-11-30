@@ -677,7 +677,54 @@ void launch_dspark_markov_q8_top1(
     int vocab, int rank, float softcap,
     cudaStream_t stream);
 
-// Coalesced 128-bit Multi-Row (2 <= rows <= 8) Dense & MoE Verify/Draft Kernels
+// Dual-Stream Fused Greedy Markov Step: reads 51 MiB fold_q8 ONCE for both streams A and B!
+void launch_dspark_markov_q8_pair_top1(
+    const __nv_bfloat16* latentA,  // [rank]
+    const __nv_bfloat16* latentB,  // [rank]
+    const int8_t* fold_codes,      // [vocab, rank]
+    const __half* fold_sc,         // [vocab, rank/32]
+    const float* base_logitsA,     // [vocab]
+    const float* base_logitsB,     // [vocab]
+    const float* fold_bias,        // [vocab]
+    float* scratch_part_valsA,     // [>= (vocab + 31) / 32]
+    int32_t* scratch_part_idsA,    // [>= (vocab + 31) / 32]
+    float* scratch_part_valsB,     // [>= (vocab + 31) / 32]
+    int32_t* scratch_part_idsB,    // [>= (vocab + 31) / 32]
+    int32_t* out_top1_idA,         // [1]
+    int32_t* out_top1_idB,         // [1]
+    int vocab, int rank, float softcap,
+    cudaStream_t stream);
+
+// N-Way (2 <= N <= 4) Fused Greedy Markov Step: reads 51 MiB fold_q8 ONCE for up to 4 streams!
+void launch_dspark_markov_q8_multi_top1(
+    int n_streams,                 // 2..4
+    const __nv_bfloat16* latent0,
+    const __nv_bfloat16* latent1,
+    const __nv_bfloat16* latent2,
+    const __nv_bfloat16* latent3,
+    const int8_t* fold_codes,      // [vocab, rank]
+    const __half* fold_sc,         // [vocab, rank/32]
+    const float* base_logits0,     // [vocab]
+    const float* base_logits1,     // [vocab]
+    const float* base_logits2,     // [vocab]
+    const float* base_logits3,     // [vocab]
+    const float* fold_bias,        // [vocab]
+    float* scratch_part_vals0,
+    int32_t* scratch_part_ids0,
+    float* scratch_part_vals1,
+    int32_t* scratch_part_ids1,
+    float* scratch_part_vals2,
+    int32_t* scratch_part_ids2,
+    float* scratch_part_vals3,
+    int32_t* scratch_part_ids3,
+    int32_t* out_top1_id0,
+    int32_t* out_top1_id1,
+    int32_t* out_top1_id2,
+    int32_t* out_top1_id3,
+    int vocab, int rank, float softcap,
+    cudaStream_t stream);
+
+// Coalesced 128-bit Multi-Row (2 <= rows <= 16) Dense & MoE Verify/Draft Kernels
 // Eliminates BM=32 TC tile waste & uncoalesced byte loads AND preserves exact FP32 decode(1) parity!
 void launch_gemv_batch_q6_g32(
     const __nv_bfloat16* x, const uint8_t* lo4, const uint8_t* hi2, const __half* scales,

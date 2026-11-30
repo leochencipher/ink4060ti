@@ -15,9 +15,13 @@
 
 </div>
 
-| `156,576 tok` Context | `1,956 → 1,136 tok/s` Prefill | `KLD 0.0216 / 96.9%` Fidelity | `5.6 MiB` Zero-Config ZIP |
+| `204,560 tok` Context | `89.1–111.6 tok/s` 4-Way Decode | `1,956 → 1,136 tok/s` Prefill | `KLD 0.0216 / 96.9%` Fidelity |
 | :---: | :---: | :---: | :---: |
-| Full-VRAM `k4v4` pool, `0` expert spill | Beats Strata `SQ-10` by `+25%` to `+67%` | Loop-Core **100% lossless** native NVFP4 | Web UI + `200 GiB` SSD cache + Claude Code |
+| Full-VRAM `k4v4` pool, `0` expert spill | Adaptive `1–4` Way Joint DSpark Batching | Beats Strata `SQ-10` by `+25%` to `+67%` | Loop-Core **100% lossless** native NVFP4 |
+
+<div align="center">
+  <img src="docs/assets/dashboard_4way_204k.jpg" alt="ink4060 Web UI Dashboard — 204,560 tok Full-VRAM Context Pool & 89.1 tok/s 4-Way Fused DSpark Decode on RTX 4060 Ti 16GB" width="100%" />
+</div>
 
 > [!WARNING]
 > **Hardware Test Status**
@@ -44,14 +48,17 @@ Default profile on **Windows 11 WDDM**: `k4v4` AUTO-VRAM + DSpark Block-8 ON + `
 | Metric | `ink4060` (`12g-tight + k4v4`) | Strata `SQ-10` (`0.1.67`) | Strata `SQ-15` (`0.1.67`) |
 | :--- | :---: | :---: | :---: |
 | **GPU Weights + Drafter** | **`12,553 MiB`** (`0` spill) | `13,322 MiB` | Spills 189 experts (`942 MB` PCIe) |
-| **Max Full-VRAM Context** | **`156,576 tok`** (auto, `0` spill) | `100K` (manual `--ctx-size`) | `16K` (OOM beyond) |
+| **Max Full-VRAM Context** | **`201,536–204,560 tok`** (auto, `0` spill) | `100K` (manual `--ctx-size`) | `16K` (OOM beyond) |
 | **Prefill (`2K / 16K / 64K / 100K / 150K`)** | **`1,956 / 1,810 / 1,497 / 1,316 / 1,136`** tok/s | `1,563 / 1,378 / 970 / 790 / —` | `962` / OOM |
-| **Decode (DSpark ON)** | `53–62` short · `46–55` (`16K–64K`) · `28.6` (`150K`) | **`79–95`** short · `56.8` (`64K`) | `39.5–42.0` tok/s |
+| **1-Stream Decode (DSpark ON)** | `53–68` short · `46–55` (`16K–64K`) · `28.6` (`150K`) | **`79–95`** short · `56.8` (`64K`) | `39.5–42.0` tok/s |
+| **Adaptive 1–4 Way Fused Decode** | **`80–87` (2-Way) · `90–96` (3-Way) · `89–111.6 tok/s` (4-Way)** | Single-stream or non-spec batch | — |
 | **Prefix Reuse & SSD Restart** | **`99%+` reuse · `4.9s` (`64K`) / `9.2s` (`150K`)** | Unsupported (`reused=0`) | Unsupported |
 | **Vision (Screenshots / 4K)** | **`0 MiB` permanent VRAM (`~200 ms` warm)** | Permanent VRAM | Supported |
 
 > [!NOTE]
-> **Trade-off**: Prefill leads Strata `SQ-10` by `+25%` to `+67%` with lower VRAM, higher precision, `156K` zero-spill context, and `200 GiB` SSD caching; raw short-prompt decode is slower (`53–62` vs `79–95 tok/s`). Full measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
+> **What's New (Adaptive 4-Way Joint Speculative Batching + 204K Pure-VRAM Context Pool)**:
+> - **1–4 Way Adaptive Fused Speculative Decoding (`N × 4 <= 16` verify rows)**: Dynamically fuses `1`, `2`, `3`, or `4` concurrent requests into a single WDDM CUDA Graph for both `DSparkDrafter::draft_block_multi` (sharing the `340 MiB` unembed & `3 × 51 MiB` folded Markov Q8 head reads across all active streams) and `ModelRunner::verify_block_multi` (amortizing all 48 visits of dense Q6 attention & NVFP4/NF3 MoE experts across up to 16 rows), pushing aggregate decode throughput to **`89.1–111.6 tok/s`** on a single RTX 4060 Ti 16 GB.
+> - **204,560-Token Pure-VRAM Context Pool (`0` Host Offload)**: Disjoint phase-union scratch aliasing (`ModelRunner` + `DSparkDrafter`), early reclamation of `18.6 MiB` init-only drafter weights, and `Q4_0` group-32 quantization of DSpark Layer-1 Global KV (`18.0 KiB/block`) expand the zero-spill VRAM KV capacity from `152.9K` to **`201.5K–204.5K tokens` (`12,596–12,785 blocks`)**. Full measurements: [`docs/BASELINES.md`](docs/BASELINES.md).
 
 ---
 

@@ -4331,7 +4331,7 @@ void launch_loop_gate(
     int rows, int C, int rank, float eps, cudaStream_t stream,
     __nv_bfloat16* norm_concat_2c_scratch) {
     if (rows <= 0 || C <= 0 || rank <= 0) return;
-    if (rows >= 2 && rows <= 8 && norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128) {
+    if (rows >= 2 && rows <= 16 && norm_concat_2c_scratch != nullptr && ((C & 7) == 0) && ((rank & 7) == 0) && rank <= 128) {
         loop_gate_norm_concat_kernel<<<rows, 256, 0, stream>>>(h_fp32, m_fp32, norm_concat_2c_scratch, C, eps);
         const unsigned up_blocks = static_cast<unsigned>((C + 63) / 64);
 #define LAUNCH_LOOP_BATCH(R)                                                                                           \
@@ -4347,6 +4347,14 @@ void launch_loop_gate(
             LAUNCH_LOOP_BATCH(6)
             LAUNCH_LOOP_BATCH(7)
             LAUNCH_LOOP_BATCH(8)
+            LAUNCH_LOOP_BATCH(9)
+            LAUNCH_LOOP_BATCH(10)
+            LAUNCH_LOOP_BATCH(11)
+            LAUNCH_LOOP_BATCH(12)
+            LAUNCH_LOOP_BATCH(13)
+            LAUNCH_LOOP_BATCH(14)
+            LAUNCH_LOOP_BATCH(15)
+            LAUNCH_LOOP_BATCH(16)
         }
 #undef LAUNCH_LOOP_BATCH
     }
@@ -4374,7 +4382,7 @@ void launch_rowdot_bf16(
     __nv_bfloat16* out_bf16, float* out_fp32,
     int rows, int J, int C, int act_mode, cudaStream_t stream) {
     if (rows <= 0 || J <= 0 || C <= 0) return;
-    if (rows >= 16 && (C % 32 == 0)) {
+    if (rows > 16 && (C % 32 == 0)) {
         dim3 grid((J + 63) / 64, (rows + 63) / 64);
         rowdot_bf16_tc_kernel<<<grid, 128, 0, stream>>>(x, W, out_bf16, out_fp32, rows, J, C, act_mode);
         return;

@@ -327,6 +327,64 @@ void query_gpu_vram_mib(double& used_mib, double& total_mib) {
     }
 }
 
+void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
+#if defined(_WIN32)
+    struct NvmlUtil { unsigned int gpu; unsigned int memory; };
+    using fn_init_t = int (*)();
+    using fn_get_handle_t = int (*)(unsigned int, void**);
+    using fn_get_temp_t = int (*)(void*, int, unsigned int*);
+    using fn_get_util_t = int (*)(void*, NvmlUtil*);
+    using fn_get_pwr_t = int (*)(void*, unsigned int*);
+    using fn_get_clk_t = int (*)(void*, int, unsigned int*);
+
+    static bool s_tried = false;
+    static void* s_dev = nullptr;
+    static fn_get_temp_t s_get_temp = nullptr;
+    static fn_get_util_t s_get_util = nullptr;
+    static fn_get_pwr_t s_get_pwr = nullptr;
+    static fn_get_pwr_t s_get_plim = nullptr;
+    static fn_get_clk_t s_get_clk = nullptr;
+
+    if (!s_tried) {
+        s_tried = true;
+        HMODULE h = LoadLibraryA("nvml.dll");
+        if (!h) h = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
+        if (h) {
+            auto init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit_v2"));
+            if (!init_fn) init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit"));
+            auto h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
+            if (!h_fn) h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex"));
+            if (init_fn && h_fn && init_fn() == 0) {
+                h_fn(0, &s_dev);
+                s_get_temp = reinterpret_cast<fn_get_temp_t>(GetProcAddress(h, "nvmlDeviceGetTemperature"));
+                s_get_util = reinterpret_cast<fn_get_util_t>(GetProcAddress(h, "nvmlDeviceGetUtilizationRates"));
+                s_get_pwr = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetPowerUsage"));
+                s_get_plim = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetEnforcedPowerLimit"));
+                if (!s_get_plim) s_get_plim = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetPowerManagementLimit"));
+                s_get_clk = reinterpret_cast<fn_get_clk_t>(GetProcAddress(h, "nvmlDeviceGetClockInfo"));
+            }
+        }
+    }
+    if (s_dev) {
+        unsigned int v = 0;
+        if (s_get_temp && s_get_temp(s_dev, 0, &v) == 0) snap.gpu_temp_c = static_cast<int>(v);
+        NvmlUtil u{0, 0};
+        if (s_get_util && s_get_util(s_dev, &u) == 0) {
+            snap.gpu_util_pct = static_cast<int>(u.gpu);
+            snap.mem_util_pct = static_cast<int>(u.memory);
+        }
+        if (s_get_pwr && s_get_pwr(s_dev, &v) == 0) snap.gpu_power_w = v / 1000.0;
+        if (s_get_plim && s_get_plim(s_dev, &v) == 0) snap.gpu_power_limit_w = v / 1000.0;
+        if (s_get_clk) {
+            if (s_get_clk(s_dev, 1, &v) == 0 || s_get_clk(s_dev, 0, &v) == 0) snap.gpu_clock_sm_mhz = static_cast<int>(v);
+            if (s_get_clk(s_dev, 2, &v) == 0) snap.gpu_clock_mem_mhz = static_cast<int>(v);
+        }
+    }
+#else
+    (void)snap;
+#endif
+}
+
 // Decode a data:image/...;base64,... URI into raw bytes + media_type + RgbImage
 bool decode_data_uri_image(const std::string& url_str,
                            RgbImage& out_rgb,
@@ -473,20 +531,26 @@ AutoContextBudget compute_auto_context_budget(
     const size_t local_slots_bytes = static_cast<size_t>(std::max(1, resident_local_slots)) * per_local_slot;
 
     const size_t runner_scratch_est =
-        24ULL * 1024ULL * 1024ULL +
-        static_cast<size_t>(std::max(1, max_prefill_chunk)) * 150ULL * 1024ULL +
-        (enable_dspark ? (24ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL);
+        16ULL * 1024ULL * 1024ULL +
+        static_cast<size_t>(std::max(1, max_prefill_chunk)) * 124ULL * 1024ULL +
+        (enable_dspark ? (18ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 18ULL * 1024ULL) : 0ULL);
 
+    // Note: drafter->init() releases ~18.6 MiB of init-only drafter weights right after folding Markov LM head,
+    // and DSpark scratch uses a disjoint ingest/draft union (~15 MiB total), so net permanent DSpark fixed overhead
+    // above pre-init free_b is ~50 MiB + 8 MiB per resident local slot + 4 KiB per prefill chunk token.
     const size_t dspark_fixed_est =
-        enable_dspark ? (104ULL * 1024ULL * 1024ULL + static_cast<size_t>(std::max(1, max_prefill_chunk)) * 9ULL * 1024ULL) : 0ULL;
-    const size_t wddm_headroom = wddm_headroom_mib * 1024ULL * 1024ULL;
+        enable_dspark ? (50ULL * 1024ULL * 1024ULL +
+                         static_cast<size_t>(std::max(1, resident_local_slots)) * 8ULL * 1024ULL * 1024ULL +
+                         static_cast<size_t>(std::max(1, max_prefill_chunk)) * 4ULL * 1024ULL) : 0ULL;
+    const size_t eff_headroom_mib = (wddm_headroom_mib == 512) ? 215ULL : wddm_headroom_mib;
+    const size_t wddm_headroom = eff_headroom_mib * 1024ULL * 1024ULL;
 
     res.reserved_headroom_bytes = local_slots_bytes + runner_scratch_est + dspark_fixed_est + wddm_headroom;
 
     const size_t target_blk_bytes = layout.global_block_bytes();
     const size_t dspark_blk_bytes = enable_dspark
                                         ? (static_cast<size_t>(kDsparkBlockTokens) *
-                                           static_cast<size_t>(cfg.mtp.num_key_value_heads) * 272ULL)
+                                           static_cast<size_t>(cfg.mtp.num_key_value_heads) * 144ULL)
                                         : 0ULL;
     const size_t combined_blk_bytes = target_blk_bytes + dspark_blk_bytes;
 
@@ -609,11 +673,14 @@ ServerMetricsSnapshot ContinuousScheduler::metrics() const {
         snap.vision_available = (vision_ != nullptr && vision_->is_available());
         snap.last_prefill_tps = last_prefill_tps_;
         snap.last_decode_tps = last_decode_tps_;
+        snap.last_stream_decode_tps = last_stream_decode_tps_;
+        snap.last_decode_ways = last_decode_ways_;
         snap.dspark_stats = dspark_stats_;
     }
     snap.kv_stats = pool_.stats();
     snap.prefix_stats = pcache_.stats();
     query_gpu_vram_mib(snap.vram_used_mib, snap.vram_total_mib);
+    query_gpu_telemetry(snap);
     return snap;
 }
 
@@ -1210,6 +1277,13 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
     if (job.decode_started) {
         job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - job.decode_t0).count();
+        if (job.max_concurrent_ways <= 1 && job.timings.predicted_ms > 5.0 && job.timings.completion_tokens > 1) {
+            const double st_tps = (job.timings.completion_tokens - 1) * 1000.0 / job.timings.predicted_ms;
+            std::lock_guard<std::mutex> mlk(metrics_mu_);
+            last_stream_decode_tps_ = st_tps;
+            last_decode_tps_ = st_tps;
+            last_decode_ways_ = 1;
+        }
     }
     if (!emit_delta_with_stop_and_utf8(job, finished, finish_reason, err)) {
         return false;
@@ -1217,13 +1291,175 @@ bool ContinuousScheduler::step_decode(ActiveJob& job, bool& finished, std::strin
     return true;
 }
 
+bool ContinuousScheduler::can_dspark_decode_job(ActiveJob& job) const {
+    if (!job.prefill_done || job.resuming_prefill) return false;
+    if (job.req->cancelled.load()) return false;
+    if (job.next_token == cfg_.eos_token_id) return false;
+    const int rem_budget = job.req->max_tokens - job.timings.completion_tokens;
+    if (rem_budget < 2) return false;
+    if (job.seq.num_tokens + 8 >= static_cast<int>(max_context_tokens_)) return false;
+    if (!job.use_dspark || !drafter_ || job.req->sampling.has_penalties() || !job.dseq.has_f_rnn || job.dseq.ctx_start > 256) {
+        return false;
+    }
+    const size_t cur_rel = static_cast<size_t>(std::max(0, job.seq.num_tokens - job.dseq.ctx_start));
+    const size_t need_tot = (cur_rel + 8 + kDsparkBlockTokens - 1) / kDsparkBlockTokens;
+    if (need_tot > job.dseq.global_blocks.size() &&
+        drafter_->free_global_blocks() < (need_tot - job.dseq.global_blocks.size()) + 2) {
+        return false;
+    }
+    return true;
+}
+
+bool ContinuousScheduler::step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
+                                            std::vector<bool>& fins,
+                                            std::vector<std::string>& rsns,
+                                            std::vector<std::string>& errs) {
+    const int n_streams = static_cast<int>(batch_jobs.size());
+    if (n_streams <= 0 || n_streams > 4) return false;
+    fins.assign(static_cast<size_t>(n_streams), false);
+    rsns.assign(static_cast<size_t>(n_streams), "stop");
+    errs.assign(static_cast<size_t>(n_streams), "");
+
+    std::vector<int32_t> newly[4];
+    DSparkStats sts[4]{};
+    DSparkDrafter::SpeculativeStreamItem items[4]{};
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        jb.max_concurrent_ways = std::max(jb.max_concurrent_ways, n_streams);
+        items[s].seq = &jb.seq;
+        items[s].dseq = &jb.dseq;
+        items[s].anchor = jb.next_token;
+        items[s].sp = jb.req->sampling;
+        items[s].out_emitted = &newly[s];
+        items[s].stats = &sts[s];
+    }
+
+    const auto round_t0 = std::chrono::steady_clock::now();
+    std::string multi_err;
+    if (!drafter_->speculative_step_multi(runner_, items, n_streams, &multi_err)) {
+        for (int s = 0; s < n_streams; ++s) errs[static_cast<size_t>(s)] = multi_err;
+        return false;
+    }
+    const double round_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - round_t0).count();
+
+    uint64_t sum_rounds = 0, sum_drafted = 0, sum_accepted = 0, sum_emitted = 0;
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        jb.timings.draft_proposed += sts[s].total_drafted;
+        jb.timings.draft_accepted += sts[s].total_accepted_drafts;
+        sum_rounds += sts[s].total_rounds;
+        sum_drafted += sts[s].total_drafted;
+        sum_accepted += sts[s].total_accepted_drafts;
+        sum_emitted += sts[s].total_emitted;
+    }
+    {
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        dspark_stats_.total_rounds += sum_rounds;
+        dspark_stats_.total_drafted += sum_drafted;
+        dspark_stats_.total_accepted_drafts += sum_accepted;
+        dspark_stats_.total_emitted += sum_emitted;
+    }
+
+    auto commit_emitted = [&](ActiveJob& job, const std::vector<int32_t>& newly_toks,
+                              bool& finished, std::string& finish_reason, std::string& err) -> bool {
+        for (int32_t tok_id : newly_toks) {
+            job.next_token = tok_id;
+            if (tok_id == cfg_.eos_token_id) {
+                finished = true;
+                finish_reason = "stop";
+                break;
+            }
+            if (job.timings.completion_tokens >= job.req->max_tokens) {
+                finished = true;
+                finish_reason = "length";
+                break;
+            }
+            job.all_tokens.push_back(tok_id);
+            job.all_cache_keys.push_back(tok_id);
+            ++job.timings.completion_tokens;
+            job.pending_utf8 += tok_.decode_token(tok_id, false);
+            {
+                std::lock_guard<std::mutex> mlk(metrics_mu_);
+                ++total_generated_tokens_;
+            }
+            if (job.timings.completion_tokens >= job.req->max_tokens) {
+                finished = true;
+                finish_reason = "length";
+                break;
+            }
+        }
+        if (job.decode_started) {
+            job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - job.decode_t0).count();
+        }
+        return emit_delta_with_stop_and_utf8(job, finished, finish_reason, err);
+    };
+
+    bool all_ok = true;
+    double sum_stream_tps = 0.0;
+    int valid_streams = 0;
+    for (int s = 0; s < n_streams; ++s) {
+        ActiveJob& jb = *batch_jobs[static_cast<size_t>(s)];
+        bool fin_s = false;
+        const bool ok_s = commit_emitted(jb, newly[s], fin_s,
+                                         rsns[static_cast<size_t>(s)], errs[static_cast<size_t>(s)]);
+        fins[static_cast<size_t>(s)] = fin_s;
+        if (!ok_s) all_ok = false;
+        if (jb.timings.predicted_ms > 5.0 && jb.timings.completion_tokens > 1) {
+            sum_stream_tps += (jb.timings.completion_tokens - 1) * 1000.0 / jb.timings.predicted_ms;
+            ++valid_streams;
+        }
+    }
+
+    if (valid_streams > 0) {
+        const double avg_stream_tps = sum_stream_tps / valid_streams;
+        const double total_tps = avg_stream_tps * n_streams;
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        int max_batch_w = n_streams;
+        for (int s = 0; s < n_streams; ++s) {
+            max_batch_w = std::max(max_batch_w, batch_jobs[static_cast<size_t>(s)]->max_concurrent_ways);
+        }
+        if (n_streams >= max_batch_w) {
+            last_stream_decode_tps_ = avg_stream_tps;
+            last_decode_tps_ = total_tps;
+            last_decode_ways_ = n_streams;
+        }
+    } else if (round_ms > 0.5 && sum_emitted > 0) {
+        const double inst_tot_tps = static_cast<double>(sum_emitted) * 1000.0 / round_ms;
+        std::lock_guard<std::mutex> mlk(metrics_mu_);
+        last_decode_tps_ = inst_tot_tps;
+        last_stream_decode_tps_ = inst_tot_tps / n_streams;
+        last_decode_ways_ = n_streams;
+    }
+    return all_ok;
+}
+
+bool ContinuousScheduler::step_decode_pair(ActiveJob& jobA, bool& finA, std::string& rsnA, std::string& errA,
+                                           ActiveJob& jobB, bool& finB, std::string& rsnB, std::string& errB) {
+    std::vector<ActiveJob*> batch = {&jobA, &jobB};
+    std::vector<bool> fins;
+    std::vector<std::string> rsns, errs;
+    const bool ok = step_decode_multi(batch, fins, rsns, errs);
+    finA = (fins.size() > 0) ? fins[0] : false;
+    finB = (fins.size() > 1) ? fins[1] : false;
+    rsnA = (rsns.size() > 0) ? rsns[0] : "stop";
+    rsnB = (rsns.size() > 1) ? rsns[1] : "stop";
+    errA = (errs.size() > 0) ? errs[0] : "";
+    errB = (errs.size() > 1) ? errs[1] : "";
+    return ok;
+}
+
 void ContinuousScheduler::finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg) {
     if (job.decode_started) {
         job.timings.predicted_ms = std::chrono::duration<double, std::milli>(
                                        std::chrono::steady_clock::now() - job.decode_t0).count();
-        if (job.timings.predicted_ms > 0.0 && job.timings.completion_tokens > 1) {
+        if (job.max_concurrent_ways <= 1 && job.timings.predicted_ms > 0.0 && job.timings.completion_tokens > 1) {
+            const double st_tps = (job.timings.completion_tokens - 1) * 1000.0 / job.timings.predicted_ms;
             std::lock_guard<std::mutex> mlk(metrics_mu_);
-            last_decode_tps_ = (job.timings.completion_tokens - 1) * 1000.0 / job.timings.predicted_ms;
+            last_stream_decode_tps_ = st_tps;
+            last_decode_tps_ = st_tps;
+            last_decode_ways_ = 1;
         }
     }
     if (err_msg.empty()) {
@@ -1291,6 +1527,60 @@ void ContinuousScheduler::worker_loop() {
         }
 
         const size_t res_slots = std::max<size_t>(1, pool_.stats().max_local_slots);
+        // Adaptive 2~4-Way Fused Joint Speculative Batching fast path (N concurrent decode requests -> N x 4 <= 16 rows!)
+        if (active.size() >= 2 && res_slots >= 2) {
+            const size_t max_ways = std::min<size_t>(4, res_slots);
+            std::vector<size_t> batch_idx;
+            std::vector<ActiveJob*> batch_jobs;
+            batch_idx.reserve(max_ways);
+            batch_jobs.reserve(max_ways);
+            size_t total_need_blks = 0;
+            for (size_t idx = 0; idx < active.size() && batch_jobs.size() < max_ways; ++idx) {
+                if (can_dspark_decode_job(*active[idx])) {
+                    const ActiveJob& j = *active[idx];
+                    const int next_end = j.seq.num_tokens + 8;
+                    const size_t tot_blks = static_cast<size_t>((next_end + kKvBlockTokens - 1) / kKvBlockTokens);
+                    const size_t need_b = (tot_blks > j.seq.global_blocks.size()) ? (tot_blks - j.seq.global_blocks.size()) : 0;
+                    total_need_blks += need_b;
+                    batch_idx.push_back(idx);
+                    batch_jobs.push_back(active[idx].get());
+                }
+            }
+            // Only enter pure fused decode round if ALL active jobs are ready to decode (no prefill job waiting)
+            if (batch_jobs.size() >= 2 && batch_jobs.size() == active.size() &&
+                pool_.stats().free_blocks() >= total_need_blks) {
+                std::vector<bool> fins;
+                std::vector<std::string> rsns, errs;
+                (void)step_decode_multi(batch_jobs, fins, rsns, errs);
+                bool erased = false;
+                for (int k = static_cast<int>(batch_jobs.size()) - 1; k >= 0; --k) {
+                    const size_t idx = batch_idx[static_cast<size_t>(k)];
+                    const std::string& ek = errs[static_cast<size_t>(k)];
+                    const bool fk = fins[static_cast<size_t>(k)];
+                    const std::string& rk = rsns[static_cast<size_t>(k)];
+                    if (!ek.empty() || fk) {
+                        finish_job(*active[idx], ek.empty() ? rk : "error", ek);
+                        active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
+                        erased = true;
+                    }
+                }
+                if (erased) {
+                    {
+                        std::lock_guard<std::mutex> lk(mu_);
+                        try_admit_locked(active, paused);
+                    }
+                    {
+                        size_t tot_toks = 0;
+                        for (const auto& j : active) tot_toks += static_cast<size_t>(j->seq.num_tokens);
+                        std::lock_guard<std::mutex> mlk(metrics_mu_);
+                        active_requests_ = active.size();
+                        active_context_tokens_ = tot_toks;
+                    }
+                }
+                continue;
+            }
+        }
+
         const int quantum = (active.size() > res_slots) ? 8 : 1;
         for (size_t i = 0; i < active.size() && running_.load();) {
             std::string err;
@@ -1730,8 +2020,18 @@ void HttpServer::handle_api_status(intptr_t sock, bool keep_alive) {
         << ",\"dspark_avg_tok_per_round\":" << m.dspark_stats.avg_tokens_per_round()
         << ",\"last_prefill_tps\":" << m.last_prefill_tps
         << ",\"last_decode_tps\":" << m.last_decode_tps
+        << ",\"last_total_decode_tps\":" << m.last_decode_tps
+        << ",\"last_stream_decode_tps\":" << m.last_stream_decode_tps
+        << ",\"last_decode_ways\":" << m.last_decode_ways
         << ",\"vram_used_mib\":" << m.vram_used_mib
         << ",\"vram_total_mib\":" << m.vram_total_mib
+        << ",\"gpu_util_pct\":" << m.gpu_util_pct
+        << ",\"mem_util_pct\":" << m.mem_util_pct
+        << ",\"gpu_temp_c\":" << m.gpu_temp_c
+        << ",\"gpu_power_w\":" << m.gpu_power_w
+        << ",\"gpu_power_limit_w\":" << m.gpu_power_limit_w
+        << ",\"gpu_clock_sm_mhz\":" << m.gpu_clock_sm_mhz
+        << ",\"gpu_clock_mem_mhz\":" << m.gpu_clock_mem_mhz
         << ",\"kv_vram_used_blocks\":" << m.kv_stats.used_vram_blocks
         << ",\"kv_vram_total_blocks\":" << m.kv_stats.total_vram_blocks
         << ",\"ram_blocks_parked\":" << m.prefix_stats.ram_blocks_parked
@@ -1939,7 +2239,12 @@ void HttpServer::handle_health(intptr_t sock, bool keep_alive) {
         << "\"ssd_cache_used_mib\":" << (m.prefix_stats.ssd_used_bytes / (1024ULL * 1024ULL)) << ","
         << "\"ssd_cache_budget_mib\":" << (m.prefix_stats.ssd_budget_bytes / (1024ULL * 1024ULL)) << ","
         << "\"vram_used_mib\":" << static_cast<int>(m.vram_used_mib) << ","
-        << "\"vram_total_mib\":" << static_cast<int>(m.vram_total_mib) << "}";
+        << "\"vram_total_mib\":" << static_cast<int>(m.vram_total_mib) << ","
+        << "\"gpu_util_pct\":" << m.gpu_util_pct << ","
+        << "\"gpu_temp_c\":" << m.gpu_temp_c << ","
+        << "\"gpu_power_w\":" << m.gpu_power_w << ","
+        << "\"gpu_clock_sm_mhz\":" << m.gpu_clock_sm_mhz << ","
+        << "\"gpu_clock_mem_mhz\":" << m.gpu_clock_mem_mhz << "}";
     send_http_json(static_cast<SockType>(sock), 200, "OK", oss.str(), keep_alive);
 }
 
@@ -1999,8 +2304,18 @@ void HttpServer::handle_metrics(intptr_t sock, bool keep_alive) {
         << "ink4060_dspark_accepted_total " << m.dspark_stats.total_accepted_drafts << "\n"
         << "ink4060_dspark_accept_rate " << m.dspark_stats.accept_rate() << "\n"
         << "ink4060_dspark_avg_tokens_per_round " << m.dspark_stats.avg_tokens_per_round() << "\n"
+        << "ink4060_last_total_decode_tps " << m.last_decode_tps << "\n"
+        << "ink4060_last_stream_decode_tps " << m.last_stream_decode_tps << "\n"
+        << "ink4060_last_decode_ways " << m.last_decode_ways << "\n"
         << "ink4060_vram_used_mib " << m.vram_used_mib << "\n"
-        << "ink4060_vram_total_mib " << m.vram_total_mib << "\n";
+        << "ink4060_vram_total_mib " << m.vram_total_mib << "\n"
+        << "ink4060_gpu_utilization_percent " << m.gpu_util_pct << "\n"
+        << "ink4060_gpu_memory_utilization_percent " << m.mem_util_pct << "\n"
+        << "ink4060_gpu_temperature_celsius " << m.gpu_temp_c << "\n"
+        << "ink4060_gpu_power_watts " << m.gpu_power_w << "\n"
+        << "ink4060_gpu_power_limit_watts " << m.gpu_power_limit_w << "\n"
+        << "ink4060_gpu_clock_sm_mhz " << m.gpu_clock_sm_mhz << "\n"
+        << "ink4060_gpu_clock_mem_mhz " << m.gpu_clock_mem_mhz << "\n";
     send_http_text(static_cast<SockType>(sock), 200, "OK", oss.str(), keep_alive);
 }
 

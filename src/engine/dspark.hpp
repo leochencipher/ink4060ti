@@ -146,6 +146,61 @@ public:
                           std::string* err = nullptr,
                           int fixed_draft_steps = 0);
 
+    // Dual-Stream Fused Joint Drafting (2 x NS = 2 x 3 = 6 draft tokens).
+    // Shares 340 MiB t_unembed_ and 3 x 51 MiB d_fold_q8_codes_ reads across both sequences!
+    bool draft_block_pair(DSparkSeqState& dseqA,
+                          int32_t anchorA,
+                          int pos_startA,
+                          std::vector<int32_t>& out_draft_tokensA,
+                          int nsA,
+                          DSparkSeqState& dseqB,
+                          int32_t anchorB,
+                          int pos_startB,
+                          std::vector<int32_t>& out_draft_tokensB,
+                          int nsB,
+                          std::string* err = nullptr);
+
+    // Dual-Stream Fused JointSpeculative Round (draft 3+3 -> verify 4+4=8 rows -> exact rewind -> ingest taps).
+    bool speculative_step_pair(ModelRunner& runner,
+                               SequenceKvState& seqA,
+                               DSparkSeqState& dseqA,
+                               int32_t anchorA,
+                               const SamplingParams& spA,
+                               std::vector<int32_t>& out_emittedA,
+                               DSparkStats* statsA,
+                               SequenceKvState& seqB,
+                               DSparkSeqState& dseqB,
+                               int32_t anchorB,
+                               const SamplingParams& spB,
+                               std::vector<int32_t>& out_emittedB,
+                               DSparkStats* statsB,
+                               std::string* err = nullptr);
+
+    struct SpeculativeStreamItem {
+        SequenceKvState* seq = nullptr;
+        DSparkSeqState* dseq = nullptr;
+        int32_t anchor = -1;
+        SamplingParams sp{};
+        std::vector<int32_t>* out_emitted = nullptr;
+        DSparkStats* stats = nullptr;
+    };
+
+    // N-Way (2 <= num_streams <= 4) Fused Joint Drafting (N x 3 <= 12 draft tokens).
+    // Shares 340 MiB t_unembed_ and 3 x 51 MiB d_fold_q8_codes_ reads across all active streams!
+    bool draft_block_multi(DSparkSeqState* const* dseqs,
+                           const int32_t* anchors,
+                           const int* pos_starts,
+                           std::vector<int32_t>* out_draft_tokens,
+                           const int* ns_arr,
+                           int num_streams,
+                           std::string* err = nullptr);
+
+    // N-Way (2 <= num_streams <= 4) Fused Joint Speculative Round (draft N*3 -> verify N*4<=16 rows -> rewind -> ingest taps).
+    bool speculative_step_multi(ModelRunner& runner,
+                                SpeculativeStreamItem* items,
+                                int num_streams,
+                                std::string* err = nullptr);
+
 private:
     bool bind_weights(std::string* err);
     bool init_derived_weights(std::string* err);
@@ -207,48 +262,57 @@ private:
     // Scratch slab & views
     uint8_t* scratch_slab_ = nullptr;
     size_t scratch_bytes_ = 0;
-    __nv_bfloat16* d_ctx_norm_ = nullptr;      // [max_chunk, C]
-    __nv_bfloat16* d_k_ctx_ = nullptr;         // [max_chunk, KV]
-    __nv_bfloat16* d_v_ctx_ = nullptr;         // [max_chunk, KV]
-    __nv_bfloat16* d_f_rnn_ = nullptr;         // [C]
-    __nv_bfloat16* d_anchor_raw_ = nullptr;    // [C]
-    __nv_bfloat16* d_blk_resid_ = nullptr;     // [8, C]
-    __nv_bfloat16* d_blk_h_ = nullptr;         // [8, C]
-    __nv_bfloat16* d_blk_q_ = nullptr;         // [8, Q]
-    __nv_bfloat16* d_blk_k_ = nullptr;         // [8, KV]
-    __nv_bfloat16* d_blk_v_ = nullptr;         // [8, KV]
-    __nv_bfloat16* d_blk_attn_ = nullptr;      // [8, Q]
-    __nv_bfloat16* d_blk_o_ = nullptr;         // [8, C]
-    __nv_bfloat16* d_blk_gate_ = nullptr;      // [8, IM]
-    __nv_bfloat16* d_blk_up_ = nullptr;        // [8, IM]
-    __nv_bfloat16* d_blk_mlp_mid_ = nullptr;   // [8, IM]
-    __nv_bfloat16* d_blk_mlp_out_ = nullptr;   // [8, C]
-    float* d_part_o_ = nullptr;                // [8 * H * kAttnMaxSplits * 128]
-    float2* d_part_ml_ = nullptr;              // [8 * H * kAttnMaxSplits]
-    float* d_base_logits_ = nullptr;           // [7, VOCAB]
-    __nv_bfloat16* d_markov_ctx_in_ = nullptr; // [7, 2*C]
-    float* d_markov_ctx_ = nullptr;            // [7, 3*r]
-    __nv_bfloat16* d_markov_in_ = nullptr;     // [2*r] ([state, w1])
-    float* d_markov_raw_ = nullptr;            // [3*r]
-    __nv_bfloat16* d_markov_latent_ = nullptr; // [r]
-    float* d_step_bias_ = nullptr;             // [VOCAB]
-    float* d_step_logits_ = nullptr;           // [VOCAB]
-    float* d_top1_val_ = nullptr;              // [1]
-    int32_t* d_top1_id_ = nullptr;             // [1]
-    int32_t* d_draft_ids_ = nullptr;           // [8] ([0]=anchor, [1..7]=Markov greedy outputs)
-    DecodeStepMeta* d_step_meta_ = nullptr;    // [1] (pos=pos_start, seq_len=ctx_start)
-    int32_t* d_block_table_ = nullptr;         // [max_blocks]
+    __nv_bfloat16* d_ctx_norm_ = nullptr;           // [max_chunk, C]
+    __nv_bfloat16* d_k_ctx_ = nullptr;              // [max_chunk, KV]
+    __nv_bfloat16* d_v_ctx_ = nullptr;              // [max_chunk, KV]
+    __nv_bfloat16* d_f_rnn_ = nullptr;              // alias for d_f_rnn_multi_[0]
+    __nv_bfloat16* d_f_rnn_multi_[4] = {};          // [4][C]
+    __nv_bfloat16* d_anchor_raw_ = nullptr;         // alias for d_anchor_raw_multi_[0]
+    __nv_bfloat16* d_anchor_raw_multi_[4] = {};     // [4][C]
+    __nv_bfloat16* d_blk_resid_ = nullptr;          // [8, C]
+    __nv_bfloat16* d_blk_h_ = nullptr;              // [8, C]
+    __nv_bfloat16* d_blk_q_ = nullptr;              // [8, Q]
+    __nv_bfloat16* d_blk_k_ = nullptr;              // [8, KV]
+    __nv_bfloat16* d_blk_v_ = nullptr;              // [8, KV]
+    __nv_bfloat16* d_blk_attn_ = nullptr;           // [8, Q]
+    __nv_bfloat16* d_blk_o_ = nullptr;              // [8, C]
+    __nv_bfloat16* d_blk_gate_ = nullptr;           // [8, IM]
+    __nv_bfloat16* d_blk_up_ = nullptr;             // [8, IM]
+    __nv_bfloat16* d_blk_mlp_mid_ = nullptr;        // [8, IM]
+    __nv_bfloat16* d_blk_mlp_out_ = nullptr;        // [8, C]
+    float* d_part_o_ = nullptr;                     // [8 * H * kAttnMaxSplits * 128]
+    float2* d_part_ml_ = nullptr;                   // [8 * H * kAttnMaxSplits]
+    float* d_base_logits_ = nullptr;                // [12, VOCAB]
+    __nv_bfloat16* d_markov_ctx_in_ = nullptr;      // [12, 2*C]
+    float* d_markov_ctx_ = nullptr;                 // [12, 3*r]
+    __nv_bfloat16* d_markov_in_ = nullptr;          // alias for d_markov_in_multi_[0]
+    __nv_bfloat16* d_markov_in_multi_[4] = {};      // [4][2*r] ([state, w1])
+    float* d_markov_raw_ = nullptr;                 // alias for d_markov_raw_multi_[0]
+    float* d_markov_raw_multi_[4] = {};             // [4][3*r]
+    __nv_bfloat16* d_markov_latent_ = nullptr;      // alias for d_markov_latent_multi_[0]
+    __nv_bfloat16* d_markov_latent_multi_[4] = {};  // [4][r]
+    float* d_step_bias_ = nullptr;                  // [VOCAB]
+    float* d_step_logits_ = nullptr;                // [VOCAB]
+    float* d_top1_val_ = nullptr;                   // [1]
+    int32_t* d_top1_id_ = nullptr;                  // [1]
+    int32_t* d_draft_ids_ = nullptr;                // alias for d_draft_ids_multi_[0]
+    int32_t* d_draft_ids_multi_[4] = {};            // [4][8] ([0]=anchor, [1..7]=Markov greedy outputs)
+    DecodeStepMeta* d_step_meta_ = nullptr;         // alias for d_step_meta_multi_[0]
+    DecodeStepMeta* d_step_meta_multi_[4] = {};     // [4][1] (pos=pos_start, seq_len=ctx_start)
+    int32_t* d_block_table_ = nullptr;              // alias for d_block_table_multi_[0]
+    int32_t* d_block_table_multi_[4] = {};          // [4][max_blocks]
 
     // Host-pinned staging
-    __nv_bfloat16* h_anchor_stage_ = nullptr;
+    __nv_bfloat16* h_anchor_stage_ = nullptr;       // [4 * C]
     int32_t* h_top1_id_stage_ = nullptr;
-    int32_t* h_draft_ids_stage_ = nullptr;     // [8]
-    DecodeStepMeta* h_meta_stage_ = nullptr;   // [1]
-    int32_t* h_block_table_stage_ = nullptr;
+    int32_t* h_draft_ids_stage_ = nullptr;          // [32]
+    DecodeStepMeta* h_meta_stage_ = nullptr;        // [4]
+    int32_t* h_block_table_stage_ = nullptr;        // [4 * max_blocks]
 
     // WDDM CUDA Graph per (resident_local_slot, NS in 1..7) for zero-sync greedy draft_block!
     bool use_cuda_graph_ = true;
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 8>> draft_graphs_;
+    std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> draft_multi_graphs_;
     DSparkSeqState* last_f_rnn_owner_ = nullptr;
 
     // Lightweight host RAM LRU cache for warm cached-prefix DSpark restoration

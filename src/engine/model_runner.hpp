@@ -159,6 +159,41 @@ public:
                       std::vector<int32_t>* out_emitted_tokens,
                       std::string* err = nullptr);
 
+    // Dual-Stream Fused Joint Verification (countA + countB <= 8, typically 4 + 4 = 8 rows).
+    // Shares all 48-visit QKV/Rel/Gate/Wo/MoE/Unembed weight loads across both sequences!
+    // On return, `d_tap_buf()` holds seqA's taps at [0 .. countA-1] and seqB's taps at [countA .. countA+countB-1].
+    bool verify_block_pair(SequenceKvState& seqA,
+                           const int32_t* tokensA,
+                           int countA,
+                           const SamplingParams& spA,
+                           const std::vector<std::vector<float>>* draft_probsA,
+                           int* out_accepted_kv_countA,
+                           std::vector<int32_t>* out_emitted_tokensA,
+                           SequenceKvState& seqB,
+                           const int32_t* tokensB,
+                           int countB,
+                           const SamplingParams& spB,
+                           const std::vector<std::vector<float>>* draft_probsB,
+                           int* out_accepted_kv_countB,
+                           std::vector<int32_t>* out_emitted_tokensB,
+                           std::string* err = nullptr);
+
+    struct VerifyStreamSlice {
+        SequenceKvState* seq = nullptr;
+        const int32_t* tokens = nullptr;
+        int count = 0;
+        SamplingParams sp{};
+        const std::vector<std::vector<float>>* draft_probs = nullptr;
+        int* out_accepted_kv_count = nullptr;
+        std::vector<int32_t>* out_emitted_tokens = nullptr;
+    };
+
+    // N-Way (2 <= num_streams <= 4) Fused Joint Verification (sum(count) <= 16, typically N x 4 rows).
+    // Shares all 48-visit QKV/Rel/Gate/Wo/MoE/Unembed weight loads across all active sequences!
+    bool verify_block_multi(VerifyStreamSlice* slices,
+                            int num_streams,
+                            std::string* err = nullptr);
+
     const __nv_bfloat16* d_tap_buf() const { return d_tap_buf_; }
 
     // Convenience: evaluate negative log-likelihood / teacher-forced logits over a sequence.
@@ -207,6 +242,13 @@ private:
                            bool use_verify_meta = false,
                            bool skip_embed_norm = false);
 
+    void enqueue_48_visits_multi(int num_streams,
+                                 const int* counts,
+                                 const int* pos0s,
+                                 ActiveLocalSlot* const* slots,
+                                 cudaStream_t stream,
+                                 bool use_verify_meta = false);
+
     bool ensure_seq_blocks(SequenceKvState& seq, int target_tokens);
     void upload_block_table(const SequenceKvState& seq, cudaStream_t stream);
     void lookup_embed_to_device(const int32_t* tokens, int rows, cudaStream_t stream);
@@ -235,6 +277,7 @@ private:
     L2PersistController l2_ctrl_;
     std::vector<std::unique_ptr<DecodeCudaGraph>> decode_graphs_;
     std::vector<std::array<std::unique_ptr<DecodeCudaGraph>, 9>> verify_graphs_;
+    std::unordered_map<int, std::unique_ptr<DecodeCudaGraph>> verify_multi_graphs_;
 
     // Device scratch slab & typed pointers
     uint8_t* scratch_slab_ = nullptr;
@@ -294,13 +337,17 @@ private:
     int32_t* d_block_table_ = nullptr;           // [max_blocks]
     uint8_t* d_swa_chunk_kv_ = nullptr;          // [B, kv_heads * 208] linear staging for SWA prefill
 
-    // Optional DSpark tap & Block-8 verify rewind scratch (allocated only when rcfg_.enable_dspark)
-    __nv_bfloat16* d_tap_buf_ = nullptr;         // [B, 4, C] target taps at visits 5, 23, 41, 48
-    uint8_t* d_swa_backup_ = nullptr;            // [40, 8, kv_heads * 208] SWA backup before Block-8 verify
-    __nv_bfloat16* d_verify_sconv_x_ = nullptr;  // [48, 8 * (2*C + 2*KV)] pre-conv inputs for exact rewind
-    float* d_verify_logits_ = nullptr;           // [8, VOCAB] FP32 verify logits
-    float* d_verify_top1_val_ = nullptr;         // [8]
-    int32_t* d_verify_top1_id_ = nullptr;        // [8]
+    // Optional DSpark tap & Block-8/16 verify rewind scratch (allocated only when rcfg_.enable_dspark)
+    __nv_bfloat16* d_tap_buf_ = nullptr;                 // [B, 4, C] target taps at visits 5, 23, 41, 48
+    uint8_t* d_swa_backup_ = nullptr;                    // alias for d_swa_backup_multi_[0]
+    uint8_t* d_swa_backup_multi_[4] = {};                // [4][40, 8, kv_heads * 208] SWA backup per stream 0..3
+    __nv_bfloat16* d_verify_sconv_x_ = nullptr;          // alias for d_verify_sconv_x_multi_[0]
+    __nv_bfloat16* d_verify_sconv_x_multi_[4] = {};      // [4][48, 8 * (2*C + 2*KV)] pre-conv inputs per stream 0..3
+    int32_t* d_block_table_multi_[4] = {};               // [4][max_blocks] per stream 0..3 ([0] aliases d_block_table_)
+    DecodeStepMeta* d_step_meta_multi_[4] = {};          // [4][1] per stream 0..3 ([0] aliases d_step_meta_)
+    float* d_verify_logits_ = nullptr;                   // [16, VOCAB] FP32 verify logits
+    float* d_verify_top1_val_ = nullptr;                 // [16]
+    int32_t* d_verify_top1_id_ = nullptr;                // [16]
 };
 
 }  // namespace ink4060

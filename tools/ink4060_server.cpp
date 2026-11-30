@@ -170,7 +170,8 @@ int main(int argc, char** argv) {
     std::string cli_host;
     int cli_port = 18088;
     std::string cli_api_key;
-    int cli_max_active = 0;
+    int cli_max_active = 4;
+    scfg.max_active_requests = 4;
 
     int explicit_max_ctx = 0;        // 0 => AUTO-VRAM (golden default!)
     size_t explicit_kv_mib = 0;      // 0 => AUTO-VRAM
@@ -179,7 +180,7 @@ int main(int argc, char** argv) {
     size_t ram_cache_mib = 0;        // default: auto 25% of total physical system RAM
     bool has_explicit_ram_cache = false;
     size_t headroom_mib = 512;
-    int resident_slots = 2;          // internal VRAM execution cache slots (NOT a concurrency limit!)
+    int resident_slots = 4;          // 4 dedicated resident slots for 4-way joint speculative batching!
     bool use_k4v4 = true;            // v1.0 golden default: k4v4 AUTO-VRAM (~155K 0-spill on 16GB!)
     bool enable_dspark = true;
     bool use_graph = true;

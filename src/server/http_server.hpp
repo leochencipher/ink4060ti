@@ -33,7 +33,7 @@ struct ServerConfig {
     bool default_use_dspark = true;
     int prefill_chunk_tokens = 1024;
     int max_total_context_tokens = 0;  // 0 => auto-derived from DynamicKvPool capacity (ZERO fixed --parallel cap!)
-    int max_active_requests = 0;       // 0 => dynamic unlimited concurrency; >0 caps concurrent active requests
+    int max_active_requests = 4;       // default 4 for 4-way joint speculative batching (~115 tok/s)
 
     // Personal self-hosted settings & UI metadata
     bool allow_lan = false;
@@ -96,12 +96,21 @@ struct ServerMetricsSnapshot {
     uint64_t total_images_encoded = 0;
     bool vision_available = false;
     double last_prefill_tps = 0.0;
-    double last_decode_tps = 0.0;
+    double last_decode_tps = 0.0;          // Total aggregate decode tok/s across concurrent active streams
+    double last_stream_decode_tps = 0.0;   // Per-stream decode tok/s
+    int last_decode_ways = 1;              // Active fused decode way-count (1..4)
     DSparkStats dspark_stats{};
     KvPoolStats kv_stats{};
     PrefixCacheStats prefix_stats{};
     double vram_used_mib = 0.0;
     double vram_total_mib = 0.0;
+    int gpu_util_pct = 0;
+    int mem_util_pct = 0;
+    int gpu_temp_c = 0;
+    double gpu_power_w = 0.0;
+    double gpu_power_limit_w = 0.0;
+    int gpu_clock_sm_mhz = 0;
+    int gpu_clock_mem_mhz = 0;
 };
 
 // Continuous dynamic total-context-pool scheduler (ZERO fixed --parallel cap!).
@@ -162,6 +171,7 @@ private:
         std::chrono::steady_clock::time_point prefill_t0{};
         std::chrono::steady_clock::time_point decode_t0{};
         bool decode_started = false;
+        int max_concurrent_ways = 1;
     };
 
     void worker_loop();
@@ -176,6 +186,13 @@ private:
     bool emit_delta_with_stop_and_utf8(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
     bool step_prefill(ActiveJob& job, std::string& err);
     bool step_decode(ActiveJob& job, bool& finished, std::string& finish_reason, std::string& err);
+    bool can_dspark_decode_job(ActiveJob& job) const;
+    bool step_decode_pair(ActiveJob& jobA, bool& finA, std::string& rsnA, std::string& errA,
+                          ActiveJob& jobB, bool& finB, std::string& rsnB, std::string& errB);
+    bool step_decode_multi(std::vector<ActiveJob*>& batch_jobs,
+                           std::vector<bool>& fins,
+                           std::vector<std::string>& rsns,
+                           std::vector<std::string>& errs);
     void finish_job(ActiveJob& job, const std::string& finish_reason, const std::string& err_msg);
 
     ModelRunner& runner_;
@@ -211,6 +228,8 @@ private:
     uint64_t total_images_encoded_ = 0;
     double last_prefill_tps_ = 0.0;
     double last_decode_tps_ = 0.0;
+    double last_stream_decode_tps_ = 0.0;
+    int last_decode_ways_ = 1;
     DSparkStats dspark_stats_{};
 };
 

@@ -13,7 +13,7 @@ struct AppSettings {
     int port = 18088;
     bool allow_lan = false;
     std::string api_key;
-    int max_active_requests = 0;  // 0 = dynamic total-context pool (no fixed cap)
+    int max_active_requests = 4;  // default 4 for 4-way joint speculative batching (~115 tok/s)
 };
 
 // IPv4 peer-address classification helpers (host byte order) for Management UI access control.
