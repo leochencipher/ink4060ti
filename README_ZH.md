@@ -2,13 +2,13 @@
 
 # ink4060ti
 
-**专为 Windows + 16 GB 甜品卡（RTX 4060 Ti / 5060 Ti）打造的零配置本地 CUDA C++20 推理引擎（26.4B MoE + 视觉 + DSpark）**
+**专为 16 GB 甜品卡（RTX 4060 Ti / 5060 Ti）打造的零配置本地 CUDA C++20 推理引擎（26.4B MoE + 视觉 + DSpark），支持 Windows 与 Linux**
 
 [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-0969da?style=flat-square&logo=github)](https://github.com/lzsnolimit/ink4060ti/releases/tag/v1.0.0)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-已实测通过-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-仅理论支持%20未实测-d97706?style=flat-square&logo=nvidia)](#1-支持设备)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-快速上手)
+[![Windows x64 + Linux](https://img.shields.io/badge/Windows%20x64%20%2B%20Linux-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-快速上手)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
 [English](README.md) · [简体中文](README_ZH.md) | [快速上手](#5-快速上手) · [支持设备](#1-支持设备) · [性能实测](#2-性能表现rtx-4060-ti-16-gb) · [量化损失](#3-量化精度与原版损失对比) · [安全防投毒](#4-安全与供应链防投毒)
@@ -37,6 +37,7 @@
 | **RTX 4060 Ti 16 GB**（`sm_89`） | ✅ 已实测 | 物理显卡全量跑通（权重+草稿占 `12,553 MiB`，`0` 专家溢出） |
 | **RTX 5060 Ti 16 GB**（`sm_120a`） | 🧪 仅理论支持 | 已编入可执行文件，**尚未在实体 5060 Ti 显卡测试** |
 | **Windows 10 / 11（64 位）** | ✅ 已实测 | 仅需新版 NVIDIA 驱动 — **无需安装 CUDA Toolkit、Python 或 VC++ 运行库** |
+| **Linux x86_64** | 🛠 源码编译 | 引擎与 CUDA 内核一致。需 CUDA Toolkit 12.8 及以上（`sm_120a` 要求）；暂无预编译包 |
 | **单文件自包含模型** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060`（`13.735 GiB`，去审查版，内置分词器 + 视觉塔 + DSpark） |
 
 ---
@@ -99,6 +100,13 @@
 2. 解压到剩余空间 `≥ 30 GB` 的 SSD 目录（如 `D:\ink4060\`）。
 3. 双击 **`start.bat`**：自动测速选最快镜像（[HuggingFace](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) / `hf-mirror.com`）断点续传并校验 SHA-256，启动后自动打开管理页 **`http://127.0.0.1:18088/`**。
 
+**Linux** 暂无预编译包。先按下方源码编译一次，再运行 `./start.sh`：自动测速选镜像、断点续传、校验 SHA-256 并启动服务，由 `xdg-open` 打开管理页。
+
+```bash
+scripts/build_linux.sh
+./start.sh
+```
+
 <details>
 <summary><b>接入 Claude Code / Cursor / Cline / Roo Code</b>（模型 ID：<code>ink4060-inkling-2-mini</code>）</summary>
 
@@ -108,6 +116,14 @@
   $env:ANTHROPIC_AUTH_TOKEN = "ink4060"
   $env:ANTHROPIC_MODEL = "ink4060-inkling-2-mini"
   $env:ANTHROPIC_SMALL_FAST_MODEL = "ink4060-inkling-2-mini"
+  claude
+  ```
+  Linux 下：
+  ```bash
+  export ANTHROPIC_BASE_URL=http://127.0.0.1:18088
+  export ANTHROPIC_AUTH_TOKEN=ink4060
+  export ANTHROPIC_MODEL=ink4060-inkling-2-mini
+  export ANTHROPIC_SMALL_FAST_MODEL=ink4060-inkling-2-mini
   claude
   ```
 - **Cursor / Cline / Roo Code**（OpenAI 兼容）：Base URL 填 `http://127.0.0.1:18088/v1`，API Key 填 `ink4060`（或在管理页中修改后的 Key）。
@@ -122,6 +138,21 @@
 ctest --test-dir build --output-on-failure
 .\scripts\package_release_win.ps1 -Version v1.0.0
 ```
+
+</details>
+
+<details>
+<summary><b>从源码编译（Linux）</b></summary>
+
+需要 CMake 3.24+、C++20 编译器、CUDA Toolkit 12.8 及以上。编译过程不需要显卡。
+
+```bash
+scripts/build_linux.sh                        # Release 构建，默认架构 89;120a
+ctest --test-dir build --output-on-failure
+./start.sh                                    # 缺模型时先下载，再启动
+```
+
+`CUDA_HOME` 用于指定 Toolkit 路径；`scripts/build_linux.sh --arch 89` 只编译 Ada。Linux 下视觉识别支持 PNG、JPEG、GIF、BMP、TGA、PNM，Windows 走系统 WIC 解码。
 
 </details>
 

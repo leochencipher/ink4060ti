@@ -2,13 +2,13 @@
 
 # ink4060ti
 
-**Zero-config single-GPU CUDA C++20 engine for Inkling-2-Mini-Unbound (26.4B MoE + Vision + DSpark) on Windows 16 GB RTX 4060 Ti / 5060 Ti**
+**Zero-config single-GPU CUDA C++20 engine for Inkling-2-Mini-Unbound (26.4B MoE + Vision + DSpark) on 16 GB RTX 4060 Ti / 5060 Ti**
 
 [![Release v1.0.0](https://img.shields.io/badge/Release-v1.0.0-0969da?style=flat-square&logo=github)](https://github.com/lzsnolimit/ink4060ti/releases/tag/v1.0.0)
 [![HuggingFace](https://img.shields.io/badge/HuggingFace-nv4060ti%2013.7%20GiB-ffcc00?style=flat-square&logo=huggingface&logoColor=000)](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti)
 [![RTX 4060 Ti](https://img.shields.io/badge/RTX%204060%20Ti%2016GB-Verified-1f883d?style=flat-square&logo=nvidia)](docs/BASELINES.md)
 [![RTX 5060 Ti](https://img.shields.io/badge/RTX%205060%20Ti%2016GB-Untested%20%2F%20Theoretical-d97706?style=flat-square&logo=nvidia)](#1-supported-devices)
-[![Windows x64](https://img.shields.io/badge/Windows%20x64-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-quick-start)
+[![Windows x64 + Linux](https://img.shields.io/badge/Windows%20x64%20%2B%20Linux-CUDA%20C%2B%2B20-2563eb?style=flat-square)](#5-quick-start)
 [![License](https://img.shields.io/badge/License-Apache--2.0-6b7280?style=flat-square)](LICENSE)
 
 [English](README.md) · [简体中文](README_ZH.md) | [Quick Start](#5-quick-start) · [Devices](#1-supported-devices) · [Performance](#2-performance-rtx-4060-ti-16-gb) · [Quantization Loss](#3-quantization-precision--loss-vs-original) · [Security](#4-security--supply-chain-integrity)
@@ -37,6 +37,7 @@
 | **RTX 4060 Ti 16 GB** (`sm_89`) | ✅ Verified | Physical hardware tested (`12,553 MiB` weights + drafter, `0` expert spill) |
 | **RTX 5060 Ti 16 GB** (`sm_120a`) | 🧪 Theoretical | Compiled fatbin (`89;120a`), **untested on real 5060 Ti** |
 | **Windows 10 / 11 x64** | ✅ Verified | Recent NVIDIA driver only — **no CUDA Toolkit, Python, or VC++ redist needed** |
+| **Linux x86_64** | 🛠 Source build | Same engine and kernels. Build with the CUDA Toolkit 12.8+ (`sm_120a` needs it); no prebuilt archive yet |
 | **Single-File Weight** | 📦 [`nv4060ti`](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) | `ink4060-12g-tight.ik4060` (`13.735 GiB`, uncensored/abliterated, embeds tokenizer + Vision + DSpark) |
 
 ---
@@ -99,6 +100,13 @@ Designed against recent GGUF supply-chain attacks (appended trailing malware pay
 2. Extract to an SSD folder with `≥ 30 GB` free space (e.g. `D:\ink4060\`).
 3. Double-click **`start.bat`** — auto-picks the faster mirror ([HuggingFace](https://huggingface.co/nolimit/Inkling-2-Mini-Unbound-nv4060ti) vs `hf-mirror.com`), downloads `ink4060-12g-tight.ik4060` with resume + SHA-256 check, and opens **`http://127.0.0.1:18088/`**.
 
+**Linux** has no prebuilt archive yet. Build it once (see below), then run `./start.sh`. It picks the faster mirror, resumes the download, verifies SHA-256, and starts the server. `xdg-open` opens the Web UI.
+
+```bash
+scripts/build_linux.sh
+./start.sh
+```
+
 <details>
 <summary><b>Connect Claude Code / Cursor / Cline / Roo Code</b> (Model ID: <code>ink4060-inkling-2-mini</code>)</summary>
 
@@ -108,6 +116,14 @@ Designed against recent GGUF supply-chain attacks (appended trailing malware pay
   $env:ANTHROPIC_AUTH_TOKEN = "ink4060"
   $env:ANTHROPIC_MODEL = "ink4060-inkling-2-mini"
   $env:ANTHROPIC_SMALL_FAST_MODEL = "ink4060-inkling-2-mini"
+  claude
+  ```
+  On Linux:
+  ```bash
+  export ANTHROPIC_BASE_URL=http://127.0.0.1:18088
+  export ANTHROPIC_AUTH_TOKEN=ink4060
+  export ANTHROPIC_MODEL=ink4060-inkling-2-mini
+  export ANTHROPIC_SMALL_FAST_MODEL=ink4060-inkling-2-mini
   claude
   ```
 - **Cursor / Cline / Roo Code** (OpenAI compatible): Base URL `http://127.0.0.1:18088/v1`, API Key `ink4060` (or the custom key saved in the Web UI).
@@ -122,6 +138,21 @@ Designed against recent GGUF supply-chain attacks (appended trailing malware pay
 ctest --test-dir build --output-on-failure
 .\scripts\package_release_win.ps1 -Version v1.0.0
 ```
+
+</details>
+
+<details>
+<summary><b>Build from Source (Linux)</b></summary>
+
+Requires CMake 3.24+, a C++20 compiler, and the CUDA Toolkit 12.8 or newer. Building needs no GPU.
+
+```bash
+scripts/build_linux.sh                        # Release build, archs 89;120a
+ctest --test-dir build --output-on-failure
+./start.sh                                    # downloads the model if missing, then launches
+```
+
+`CUDA_HOME` selects the toolkit. `scripts/build_linux.sh --arch 89` builds for Ada only. Vision accepts PNG, JPEG, GIF, BMP, TGA, and PNM on Linux; Windows uses the built-in WIC codecs.
 
 </details>
 
