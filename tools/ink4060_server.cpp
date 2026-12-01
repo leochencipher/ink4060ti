@@ -36,6 +36,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #else
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
@@ -140,6 +141,21 @@ std::string auto_discover_model(const fs::path& app_dir) {
 void open_browser_url(const std::string& url) {
 #if defined(_WIN32)
     ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#elif defined(__linux__)
+    // Double fork so xdg-open can outlive this process without leaving a zombie behind.
+    const pid_t pid = fork();
+    if (pid == 0) {
+        const pid_t helper = fork();
+        if (helper == 0) {
+            execlp("xdg-open", "xdg-open", url.c_str(), static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        _exit(helper < 0 ? 127 : 0);
+    }
+    if (pid > 0) {
+        int status = 0;
+        waitpid(pid, &status, 0);
+    }
 #else
     (void)url;
 #endif
@@ -236,7 +252,7 @@ int main(int argc, char** argv) {
             std::printf(
                 "ink4060 - Personal Local LLM Server (RTX 4060 Ti 16G / RTX 5060 Ti 16G)\n"
                 "Usage: %s [--model <model.ik4060>] [--tokenizer <tokenizer.json>] [--port 18088] [--max-active 0] [--no-open]\n"
-                "Zero-config defaults: k4v4 AUTO-VRAM (~155K), 25%% RAM cache, 200 GiB SSD cache (<app_dir>\\kv_cache),\n"
+                "Zero-config defaults: k4v4 AUTO-VRAM (~155K), 25%% RAM cache, 200 GiB SSD cache (<app_dir>/kv_cache),\n"
                 "                      chunk=1024, DSpark ON, Vision ON (0 MiB permanent VRAM), Web UI at http://127.0.0.1:<port>/\n",
                 argv[0]);
             return 0;
@@ -275,7 +291,7 @@ int main(int argc, char** argv) {
     if (model_path.empty()) {
         std::fprintf(stderr,
                      "[ERROR] No .ik4060 model file found in %s.\n"
-                     "        Run start.bat to download ink4060-12g-tight.ik4060 automatically, or pass --model <file.ik4060>.\n",
+                     "        Run start.bat (Windows) or ./start.sh (Linux) to download ink4060-12g-tight.ik4060 automatically, or pass --model <file.ik4060>.\n",
                      path_to_utf8_str(app_dir).c_str());
         return 1;
     }

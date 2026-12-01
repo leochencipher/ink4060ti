@@ -14,6 +14,7 @@ if (INK4060_STATIC_RUNTIME AND MSVC)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
 set(INK4060_CUDART_LIB CUDA::cudart)
 if (INK4060_STATIC_RUNTIME)
@@ -34,6 +35,8 @@ add_library(ink4060_core STATIC
     src/tokenizer/bpe_tokenizer.cpp
 )
 target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(ink4060_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ink4060_core PUBLIC Threads::Threads)
 if (WIN32)
     target_link_libraries(ink4060_core PUBLIC windowscodecs ole32)
 endif()
@@ -65,6 +68,9 @@ target_include_directories(ink4060_cuda PUBLIC
 target_link_libraries(ink4060_cuda PUBLIC ink4060_core ${INK4060_CUDART_LIB})
 if (WIN32)
     target_link_libraries(ink4060_cuda PUBLIC ws2_32 shell32)
+else()
+    # dlopen for NVML telemetry (/metrics GPU temp, utilization, power, clocks)
+    target_link_libraries(ink4060_cuda PUBLIC ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(ink4060_cuda PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 -lineinfo $<$<CXX_COMPILER_ID:MSVC>:-Xcompiler=/wd4819>>

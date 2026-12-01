@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +35,7 @@ static bool sock_would_block() {
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <dlfcn.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -65,7 +67,13 @@ bool send_all(SockType s, const char* data, size_t len) {
 #if defined(_WIN32)
         int n = send(s, data + sent, static_cast<int>(std::min<size_t>(len - sent, 1 << 20)), 0);
 #else
-        ssize_t n = ::send(s, data + sent, len - sent, 0);
+        const int flags =
+#if defined(MSG_NOSIGNAL)
+            MSG_NOSIGNAL;
+#else
+            0;
+#endif
+        ssize_t n = ::send(s, data + sent, len - sent, flags);
 #endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
@@ -328,7 +336,6 @@ void query_gpu_vram_mib(double& used_mib, double& total_mib) {
 }
 
 void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
-#if defined(_WIN32)
     struct NvmlUtil { unsigned int gpu; unsigned int memory; };
     using fn_init_t = int (*)();
     using fn_get_handle_t = int (*)(unsigned int, void**);
@@ -336,6 +343,29 @@ void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
     using fn_get_util_t = int (*)(void*, NvmlUtil*);
     using fn_get_pwr_t = int (*)(void*, unsigned int*);
     using fn_get_clk_t = int (*)(void*, int, unsigned int*);
+    using sym_t = void (*)();
+
+#if defined(_WIN32)
+    using nvml_lib_t = HMODULE;
+    auto open_nvml = []() -> nvml_lib_t {
+        HMODULE h = LoadLibraryA("nvml.dll");
+        if (!h) h = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
+        return h;
+    };
+    auto load_sym = [](nvml_lib_t h, const char* name) -> sym_t {
+        return reinterpret_cast<sym_t>(GetProcAddress(h, name));
+    };
+#else
+    using nvml_lib_t = void*;
+    auto open_nvml = []() -> nvml_lib_t {
+        void* h = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!h) h = ::dlopen("libnvidia-ml.so", RTLD_LAZY | RTLD_LOCAL);
+        return h;
+    };
+    auto load_sym = [](nvml_lib_t h, const char* name) -> sym_t {
+        return reinterpret_cast<sym_t>(::dlsym(h, name));
+    };
+#endif
 
     static bool s_tried = false;
     static void* s_dev = nullptr;
@@ -347,21 +377,20 @@ void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
 
     if (!s_tried) {
         s_tried = true;
-        HMODULE h = LoadLibraryA("nvml.dll");
-        if (!h) h = LoadLibraryA("C:\\Windows\\System32\\nvml.dll");
+        nvml_lib_t h = open_nvml();
         if (h) {
-            auto init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit_v2"));
-            if (!init_fn) init_fn = reinterpret_cast<fn_init_t>(GetProcAddress(h, "nvmlInit"));
-            auto h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex_v2"));
-            if (!h_fn) h_fn = reinterpret_cast<fn_get_handle_t>(GetProcAddress(h, "nvmlDeviceGetHandleByIndex"));
+            auto init_fn = reinterpret_cast<fn_init_t>(load_sym(h, "nvmlInit_v2"));
+            if (!init_fn) init_fn = reinterpret_cast<fn_init_t>(load_sym(h, "nvmlInit"));
+            auto h_fn = reinterpret_cast<fn_get_handle_t>(load_sym(h, "nvmlDeviceGetHandleByIndex_v2"));
+            if (!h_fn) h_fn = reinterpret_cast<fn_get_handle_t>(load_sym(h, "nvmlDeviceGetHandleByIndex"));
             if (init_fn && h_fn && init_fn() == 0) {
                 h_fn(0, &s_dev);
-                s_get_temp = reinterpret_cast<fn_get_temp_t>(GetProcAddress(h, "nvmlDeviceGetTemperature"));
-                s_get_util = reinterpret_cast<fn_get_util_t>(GetProcAddress(h, "nvmlDeviceGetUtilizationRates"));
-                s_get_pwr = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetPowerUsage"));
-                s_get_plim = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetEnforcedPowerLimit"));
-                if (!s_get_plim) s_get_plim = reinterpret_cast<fn_get_pwr_t>(GetProcAddress(h, "nvmlDeviceGetPowerManagementLimit"));
-                s_get_clk = reinterpret_cast<fn_get_clk_t>(GetProcAddress(h, "nvmlDeviceGetClockInfo"));
+                s_get_temp = reinterpret_cast<fn_get_temp_t>(load_sym(h, "nvmlDeviceGetTemperature"));
+                s_get_util = reinterpret_cast<fn_get_util_t>(load_sym(h, "nvmlDeviceGetUtilizationRates"));
+                s_get_pwr = reinterpret_cast<fn_get_pwr_t>(load_sym(h, "nvmlDeviceGetPowerUsage"));
+                s_get_plim = reinterpret_cast<fn_get_pwr_t>(load_sym(h, "nvmlDeviceGetEnforcedPowerLimit"));
+                if (!s_get_plim) s_get_plim = reinterpret_cast<fn_get_pwr_t>(load_sym(h, "nvmlDeviceGetPowerManagementLimit"));
+                s_get_clk = reinterpret_cast<fn_get_clk_t>(load_sym(h, "nvmlDeviceGetClockInfo"));
             }
         }
     }
@@ -380,9 +409,6 @@ void query_gpu_telemetry(ServerMetricsSnapshot& snap) {
             if (s_get_clk(s_dev, 2, &v) == 0) snap.gpu_clock_mem_mhz = static_cast<int>(v);
         }
     }
-#else
-    (void)snap;
-#endif
 }
 
 // Decode a data:image/...;base64,... URI into raw bytes + media_type + RgbImage
@@ -1710,6 +1736,9 @@ bool HttpServer::start(std::string* err) {
         if (err) *err = "WSAStartup failed";
         return false;
     }
+#else
+    // A client that drops mid-SSE must not kill the process; send() also passes MSG_NOSIGNAL.
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
     std::string host;
     int port_val = 18088;
