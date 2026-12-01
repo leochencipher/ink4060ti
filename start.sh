@@ -88,7 +88,7 @@ if [[ -z "$MODEL_PATH" ]]; then
     EXPECT_SHA="${INK4060_MODEL_SHA256:-}"
     if [[ -z "$EXPECT_SHA" && -f "$APP_DIR/SHA256SUMS.txt" ]]; then
         EXPECT_SHA="$(awk -v name="$MODEL_NAME" '
-            { if (tolower($2) == tolower(name)) { print $1; exit } }
+            { n = $2; sub(/^\*/, "", n); if (tolower(n) == tolower(name)) { print $1; exit } }
         ' "$APP_DIR/SHA256SUMS.txt")"
     fi
 
