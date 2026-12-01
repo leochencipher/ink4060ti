@@ -100,17 +100,29 @@ static int test_vision_cpu_helpers() {
     CHECK(img.rgb[0] == 255 && img.rgb[4] == 255 && img.rgb[8] == 255);
     CHECK(img.content_hash != 0);
 
-    // 1c. data:audio/ rejection (both lowercase & uppercase)
+    // 1c. PNG decode: WIC on Windows, stb_image elsewhere. 2x2 red/green/blue/white.
+    const std::string png_b64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR42mP4z8DAAMIM/4EAAB/uBfvxq7p3AAAAAElFTkSuQmCC";
+    std::vector<uint8_t> png_raw;
+    CHECK(vision_decode_base64(png_b64, png_raw, &err));
+    CHECK(vision_decode_image_bytes(png_raw.data(), png_raw.size(), img, &err));
+    CHECK(img.width == 2 && img.height == 2 && img.rgb.size() == 12);
+    CHECK(img.rgb[0] == 255 && img.rgb[1] == 0 && img.rgb[2] == 0);
+    CHECK(img.rgb[3] == 0 && img.rgb[4] == 255 && img.rgb[5] == 0);
+    CHECK(img.rgb[6] == 0 && img.rgb[7] == 0 && img.rgb[8] == 255);
+    CHECK(img.rgb[9] == 255 && img.rgb[10] == 255 && img.rgb[11] == 255);
+
+    // 1d. data:audio/ rejection (both lowercase & uppercase)
     CHECK(!vision_decode_image_url_or_path("data:audio/wav;base64," + b64, img, &err, false));
     CHECK(err.find("audio") != std::string::npos);
     CHECK(!vision_decode_image_url_or_path("DATA:AUDIO/MP3;BASE64," + b64, img, &err, false));
     CHECK(err.find("audio") != std::string::npos);
 
-    // 1d. Remote http(s):// rejection
+    // 1e. Remote http(s):// rejection
     CHECK(!vision_decode_image_url_or_path("http://example.com/pic.png", img, &err, true));
     CHECK(!vision_decode_image_url_or_path("HTTPS://example.com/pic.png", img, &err, false));
 
-    // 1e. allow_local_files=false blocks bare path & file:// over HTTP, while allow_local_files=true succeeds for CLI (incl. Unicode path!)
+    // 1f. allow_local_files=false blocks bare path & file:// over HTTP, while allow_local_files=true succeeds for CLI (incl. Unicode path!)
     const fs::path tmp_dir = make_temp_dir("vision_\xE5\x9B\xBE\xE5\x83\x8F");
     const fs::path ppm_file = tmp_dir / utf8_or_acp_to_path("sample_\xE5\x9B\xBE.ppm");
     const std::string ppm_utf8 = path_to_utf8_str(ppm_file);
@@ -125,7 +137,7 @@ static int test_vision_cpu_helpers() {
     CHECK(vision_decode_image_url_or_path("file://" + ppm_utf8, img, &err, true));
     CHECK(img.width == 2 && img.height == 2);
 
-    // 1f. Grid clamp for 1920x1080 under --chunk 256 scratch budget
+    // 1g. Grid clamp for 1920x1080 under --chunk 256 scratch budget
     InklingConfig cfg{};
     CHECK(test_fixture::load_test_config("", cfg, nullptr, &err));
     int gh = 0, gw = 0;

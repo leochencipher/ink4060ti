@@ -34,6 +34,10 @@ add_library(ink4060_core STATIC
     src/server/request_log.cpp
     src/tokenizer/bpe_tokenizer.cpp
 )
+if (NOT WIN32)
+    # stb_image decodes PNG/JPEG/GIF/BMP/PNM off Windows; Windows uses the WIC system codec.
+    target_sources(ink4060_core PRIVATE src/engine/stb_image_impl.cpp)
+endif()
 target_include_directories(ink4060_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(ink4060_core PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ink4060_core PUBLIC Threads::Threads)

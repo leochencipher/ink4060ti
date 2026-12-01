@@ -16,6 +16,8 @@
 #include <windows.h>
 #include <wincodec.h>
 #include <objbase.h>
+#else
+#include "third_party/stb_image.h"
 #endif
 
 namespace ink4060 {
@@ -206,6 +208,29 @@ bool decode_with_wic(const uint8_t* data, size_t len, RgbImage& out, std::string
     }
     return true;
 }
+#else
+bool decode_with_stb(const uint8_t* data, size_t len, RgbImage& out, std::string* err) {
+    if (len > 0x7FFFFFFFULL) {
+        if (err) *err = "Image payload exceeds 2 GiB";
+        return false;
+    }
+    int w = 0, h = 0, comp = 0;
+    unsigned char* pix = stbi_load_from_memory(data, static_cast<int>(len), &w, &h, &comp, 3);
+    if (!pix) {
+        if (err) *err = std::string("Image decode failed: ") + stbi_failure_reason();
+        return false;
+    }
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        stbi_image_free(pix);
+        if (err) *err = "Invalid image dimensions";
+        return false;
+    }
+    out.width = w;
+    out.height = h;
+    out.rgb.assign(pix, pix + static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
+    stbi_image_free(pix);
+    return true;
+}
 #endif
 
 // Separable FP32 Lanczos3 resize matching Inkling2ImageProcessor
@@ -351,9 +376,10 @@ bool vision_decode_image_bytes(const uint8_t* data, size_t len, RgbImage& out, s
         if (ok && err) err->clear();
     }
 #else
-    ok = decode_bmp_or_ppm_fallback(data, len, out);
-    if (!ok && err) {
-        *err = "Unsupported image format on non-Windows build (use BMP/PPM or Windows WIC PNG/JPEG)";
+    ok = decode_with_stb(data, len, out, err);
+    if (!ok) {
+        ok = decode_bmp_or_ppm_fallback(data, len, out);
+        if (ok && err) err->clear();
     }
 #endif
     if (!ok) return false;
